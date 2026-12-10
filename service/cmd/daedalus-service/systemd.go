@@ -280,8 +280,9 @@ func isUnitToken(f string) bool {
 	return dot > 0 && unitNamePattern.MatchString(f) && unitTypeSuffixes[f[dot+1:]]
 }
 
-// unitNotFoundResult 与 service.query 同姿势:not-found/masked 以逐字文案
+// unitNotFoundResult 是 systemd 全景视图三工具的 not-found 拒绝面:以逐字文案
 // 拒绝(systemctl show 对未知单元也退 0 并回 LoadState,退出码不可依赖)。
+// service.query 不共用本形状:它把 not-found 当观测结果返回(见 main.go)。
 func unitNotFoundResult(unit string, props map[string]string) *mcp.CallToolResult {
 	if ls := props["LoadState"]; ls == "not-found" || ls == "masked" {
 		return &mcp.CallToolResult{

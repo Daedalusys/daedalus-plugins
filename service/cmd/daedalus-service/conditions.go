@@ -9,8 +9,8 @@ import (
 )
 
 // conditionReady 是 service 资源唯一的派生条件类型:单元是否处于 active。
-// LoadState 不派生条件 —— 处理器已在 not-found/masked 时拒绝,走到这里恒为
-// loaded,派生出来是一排永真空格。
+// LoadState 不派生条件 —— 存在性由回包的 exists 位表达;not-found 时 SubState=dead,
+// Ready=False 仍是诚实观测。
 const conditionReady = "Ready"
 
 // deriveConditions 从观测属性派生条件列表。Reason 取 SubState 原文,让消费方
