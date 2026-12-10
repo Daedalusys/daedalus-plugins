@@ -1,6 +1,6 @@
 // 状态记忆接线测试(Happy/Failure QA 前缀 TestStateWiring):
-// 成功的 service.query / service.list 各落一条 state 条目、失败调用零落盘、
-// stateLog 报错时 best-effort(工具结果逐字节不变 + stderr 一行中文提示)。
+// 成功的 service.query(含 not-found 观测)/ service.list 各落一条 state 条目、
+// 被拒调用零落盘、stateLog 报错时 best-effort(工具结果逐字节不变 + stderr 一行中文提示)。
 // systemctl 注入复用 main_test.go 的 fakeSystemctl,状态路径经
 // t.Setenv(dirs.EnvStatePath) 指向 t.TempDir() 独占文件——断言精确计数
 // 不被其他测试的写入污染。
@@ -157,29 +157,47 @@ func TestStateWiring_ListSingleEntryPerCall(t *testing.T) {
 	}
 }
 
-// TestStateWiring_FailedCallsWriteNothing Failure QA:unit not-found、
-// 校验拒名、空 filter 三种失败面皆不落任何条目——连文件都不存在
-// (stateLog 从未被调用,O_CREATE 没有触发)。
-func TestStateWiring_FailedCallsWriteNothing(t *testing.T) {
+// TestStateWiring_RejectedInputsWriteNothing 只留真正的失败面:非法名与空 filter
+// 不落任何条目;not-found 已改为观测结果,由下一条用例覆盖。
+func TestStateWiring_RejectedInputsWriteNothing(t *testing.T) {
 	fakeSystemctl(t, "LoadState=not-found\n")
 	p := useTempState(t)
 	session, ctx := connectSession(t)
 
-	if res, text := callTool(t, session, ctx, map[string]any{"name": "missing"}); !res.IsError {
-		t.Fatalf("not-found 单元竟然成功: %s", text)
-	}
 	if res, text := callTool(t, session, ctx, map[string]any{"name": "a b"}); !res.IsError {
 		t.Fatalf("非法名竟然成功: %s", text)
 	}
 	if res, text := callListTool(t, session, ctx, map[string]any{"filter": ""}); !res.IsError {
 		t.Fatalf("空 filter 竟然成功: %s", text)
 	}
-
 	if entries := readState(t); len(entries) != 0 {
 		t.Errorf("失败调用产生了条目: %+v", entries)
 	}
 	if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("失败调用创建了状态文件: %v", err)
+	}
+}
+
+// TestStateWiring_NotFoundObservationRecorded not-found 是观测结果,写一条 state。
+func TestStateWiring_NotFoundObservationRecorded(t *testing.T) {
+	fakeSystemctl(t, "LoadState=not-found\n")
+	useTempState(t)
+	session, ctx := connectSession(t)
+
+	if res, text := callTool(t, session, ctx, map[string]any{"name": "missing"}); res.IsError {
+		t.Fatalf("not-found 被当成工具错误: %s", text)
+	}
+	entries := readState(t)
+	if len(entries) != 1 || entries[0].Name != "missing.service" {
+		t.Fatalf("条目 = %+v, want 一条 name=missing.service", entries)
+	}
+	// drift 的 indexState 按 ServiceState 解析 payload:not-found 观测必须仍可解。
+	var st objectmodel.ServiceState
+	if err := json.Unmarshal(entries[0].Payload, &st); err != nil {
+		t.Fatalf("Payload 不是 ServiceState 兼容 JSON(drift 会跳过该行): %v", err)
+	}
+	if st.Properties["LoadState"] != "not-found" {
+		t.Errorf("Payload LoadState = %q, want not-found", st.Properties["LoadState"])
 	}
 }
 

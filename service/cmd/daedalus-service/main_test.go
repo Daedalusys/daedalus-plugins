@@ -209,24 +209,74 @@ func TestServiceQuery_InvalidNamesNeverExecuted(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_UnitLoadStateRejected 失败面 (b):夹具 LoadState 为
-// not-found / masked 时,皆以逐字文案 "error: unit <name>.service not found"
-// 拒绝(两种 LoadState 表驱动固定)。
-func TestServiceQuery_UnitLoadStateRejected(t *testing.T) {
-	cases := []struct{ loadState, name, want string }{
-		{"not-found", "missing", "error: unit missing.service not found"},
-		{"masked", "crypto", "error: unit crypto.service not found"},
+// TestServiceQuery_NotFoundIsObservation not-found 是观测结果,不是工具错误:
+// 回包 isError=false,exists=false,Properties 保留 systemctl 原文。
+func TestServiceQuery_NotFoundIsObservation(t *testing.T) {
+	fakeSystemctl(t, "MainPID=0\nLoadState=not-found\nActiveState=inactive\n"+
+		"SubState=dead\nUnitFileState=\nActiveEnterTimestamp=\nFragmentPath=\n")
+	session, ctx := connectSession(t)
+
+	res, text := callTool(t, session, ctx, map[string]any{"name": "missing"})
+	if res.IsError {
+		t.Fatalf("not-found 被当成工具错误: %s", text)
 	}
-	for _, tc := range cases {
-		fakeSystemctl(t, "LoadState="+tc.loadState+"\n")
-		session, ctx := connectSession(t)
-		res, text := callTool(t, session, ctx, map[string]any{"name": tc.name})
-		if !res.IsError {
-			t.Fatalf("%s 单元竟然成功: %s", tc.loadState, text)
-		}
-		if text != tc.want {
-			t.Errorf("错误文本 = %q, want %q", text, tc.want)
-		}
+	var out serviceQueryOut
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("回包不是合法 JSON: %v\n%s", err, text)
+	}
+	if out.Exists {
+		t.Errorf("not-found 的 exists = true, want false")
+	}
+	if out.Name != "missing.service" || out.Properties["LoadState"] != "not-found" {
+		t.Errorf("回包 = %+v, want name=missing.service LoadState=not-found", out)
+	}
+}
+
+// TestServiceQuery_MaskedIsExisting masked 的单元仍然存在(只是被屏蔽):
+// exists=true,UnitFileState 保留 masked。
+func TestServiceQuery_MaskedIsExisting(t *testing.T) {
+	fakeSystemctl(t, "MainPID=0\nLoadState=masked\nActiveState=inactive\n"+
+		"SubState=dead\nUnitFileState=masked\nActiveEnterTimestamp=\nFragmentPath=\n")
+	session, ctx := connectSession(t)
+
+	res, text := callTool(t, session, ctx, map[string]any{"name": "crypto"})
+	if res.IsError {
+		t.Fatalf("masked 被当成工具错误: %s", text)
+	}
+	var out serviceQueryOut
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("回包不是合法 JSON: %v\n%s", err, text)
+	}
+	if !out.Exists {
+		t.Errorf("masked 的 exists = false, want true")
+	}
+	if out.Properties["UnitFileState"] != "masked" {
+		t.Errorf("UnitFileState = %q, want masked", out.Properties["UnitFileState"])
+	}
+}
+
+// fakeSystemctlFail 注入一个恒失败的假 systemctl(非零退出 + stderr)。
+func fakeSystemctlFail(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "systemctl")
+	script := "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("写入假 systemctl 失败: %v", err)
+	}
+	orig := systemctlBinary
+	systemctlBinary = path
+	t.Cleanup(func() { systemctlBinary = orig })
+}
+
+// TestServiceQuery_SystemctlFailureStillError 只有 systemctl 真失败才是工具错误。
+func TestServiceQuery_SystemctlFailureStillError(t *testing.T) {
+	fakeSystemctlFail(t)
+	session, ctx := connectSession(t)
+
+	res, text := callTool(t, session, ctx, map[string]any{"name": "sshd"})
+	if !res.IsError || !strings.Contains(text, "systemctl show 失败") {
+		t.Fatalf("真失败被吞掉: isError=%v text=%s", res.IsError, text)
 	}
 }
 
@@ -238,6 +288,11 @@ func TestServiceQuery_ToolSpec(t *testing.T) {
 	tool := findTool(t, session, ctx, "service.query")
 	if !strings.Contains(tool.Description, "只读查询 systemd 单元属性") {
 		t.Errorf("描述漂移(中文规格): %q", tool.Description)
+	}
+	// 工具没有 OutputSchema,描述是客户端唯一能看到的契约:存在性位必须写在里面。
+	if !strings.Contains(tool.Description, "exists") ||
+		!strings.Contains(tool.Description, "not-found") {
+		t.Errorf("描述未说明 exists 字段(客户端看不到存在性位): %q", tool.Description)
 	}
 	schema, ok := tool.InputSchema.(map[string]any)
 	if !ok || schema["type"] != "object" {

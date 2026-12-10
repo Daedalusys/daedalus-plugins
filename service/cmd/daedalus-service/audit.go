@@ -12,8 +12,8 @@ import (
 )
 
 // recordAudit 追加一条哈希链审计条目(只读工具,尽力而为):denied=入参
-// 校验拒绝,error=systemctl 执行失败或单元 not-found/masked。失败只落一行
-// stderr 警告,不改变工具结果。
+// 校验拒绝,error=systemctl 执行失败;not-found/masked 是观测结果,走 success。
+// 失败只落一行 stderr 警告,不改变工具结果。
 func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	if cause != nil {
 		args["error"] = shortErrText(cause)

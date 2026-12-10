@@ -66,6 +66,13 @@ type serviceQueryIn struct {
 	Name string `json:"name"`
 }
 
+// serviceQueryOut 是 service.query 的回包:ServiceState 内嵌 + 显式存在性位。
+// 「单元不存在 / 被 mask」是观测结果而不是失败,消费方不该靠匹配 LoadState 文本判断。
+type serviceQueryOut struct {
+	objectmodel.ServiceState
+	Exists bool `json:"exists"`
+}
+
 func main() {
 	// 启动期:读 policy 把 state 轮转阈值装进包全局;读不到则警告 + 默认(64 MiB)。
 	// 宽容设计——生产主路径中 state 轮转是 best-effort 缓存,不该阻断 MCP 服务器起动。
@@ -132,7 +139,7 @@ func newServer() *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "service.query",
-		Description: "只读查询 systemd 单元属性。\n\n通过 `systemctl show <name>.service` 读取固定白名单内的\n单元属性(ActiveState/SubState/MainPID/LoadState/UnitFileState/\nActiveEnterTimestamp/FragmentPath)。\n\n参数：\n    name: 单元名,省略 .service 后缀时自动补全(例如 'sshd')。\n\n返回：\n    Service 资源的类型化状态对象(kind/name/desired_state/properties/conditions)。",
+		Description: "只读查询 systemd 单元属性。\n\n通过 `systemctl show <name>.service` 读取固定白名单内的\n单元属性(ActiveState/SubState/MainPID/LoadState/UnitFileState/\nActiveEnterTimestamp/FragmentPath)。\n\n参数：\n    name: 单元名,省略 .service 后缀时自动补全(例如 'sshd')。\n\n返回：\n    Service 资源的类型化状态对象(kind/name/desired_state/properties/conditions)\n    + 存在性位 exists:false 表示单元不存在(此时 LoadState=not-found);\n    被 mask 的单元仍存在(exists=true,UnitFileState=masked)。",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -167,7 +174,7 @@ func newServer() *mcp.Server {
 }
 
 // handleServiceQuery 是 service.query 的审计入口:验证拒绝 denied,
-// systemctl 故障与 not-found/masked error,其余 success。
+// systemctl 故障 error;not-found/masked 是观测结果,走 success。
 func handleServiceQuery(ctx context.Context, _ *mcp.CallToolRequest, in serviceQueryIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := serviceQueryResult(ctx, in)
 	recordAudit("service.query", outcome, map[string]any{"name": in.Name}, cause)
@@ -185,25 +192,23 @@ func serviceQueryResult(ctx context.Context, in serviceQueryIn) (*mcp.CallToolRe
 	if err != nil {
 		return raisedError(toolName, err), "error", err
 	}
-	// not-found 与 masked 两种 LoadState 皆以逐字文案拒绝。
-	if ls := props["LoadState"]; ls == "not-found" || ls == "masked" {
-		cause := fmt.Errorf("unit %s not found", unit)
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("error: unit %s not found", unit)}},
-			IsError: true,
-		}, "error", cause
+	// not-found 与 masked 都是观测结果:前者表示单元不存在,后者表示存在但被屏蔽。
+	// 只有 systemctl 调用失败才是工具错误(上方已返回)。
+	out := serviceQueryOut{
+		ServiceState: objectmodel.ServiceState{
+			Kind:         string(objectmodel.KindService),
+			Name:         unit,
+			DesiredState: "", // 观测态无期望(查询路径恒空)
+			Properties:   props,
+			Conditions:   deriveConditions(props),
+		},
+		// LoadState=not-found 是「不存在」的唯一判据;masked 的单元仍存在。
+		Exists: props["LoadState"] != "not-found",
 	}
-	result := objectmodel.ServiceState{
-		Kind:         string(objectmodel.KindService),
-		Name:         unit,
-		DesiredState: "", // 观测态无期望(查询路径恒空)
-		Properties:   props,
-		Conditions:   deriveConditions(props),
-	}
-	// 成功观测 → state 记忆一条(Name=单元名,载荷=回包同一份 JSON);best-effort,
+	// 成功观测 → state 记忆一条(Name=单元名,载荷=回包同一份 ServiceState);best-effort,
 	// 失败只落 stderr,不影响下面的工具返回值。
-	recordServiceState(unit, result)
-	return jsonResult(result), "success", nil
+	recordServiceState(unit, out.ServiceState)
+	return jsonResult(out), "success", nil
 }
 
 // normalizeUnitName 校验单元名并补全隐式 .service 后缀。拒绝:空串、不匹配
