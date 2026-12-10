@@ -289,6 +289,11 @@ func TestServiceQuery_ToolSpec(t *testing.T) {
 	if !strings.Contains(tool.Description, "只读查询 systemd 单元属性") {
 		t.Errorf("描述漂移(中文规格): %q", tool.Description)
 	}
+	// 工具没有 OutputSchema,描述是客户端唯一能看到的契约:存在性位必须写在里面。
+	if !strings.Contains(tool.Description, "exists") ||
+		!strings.Contains(tool.Description, "not-found") {
+		t.Errorf("描述未说明 exists 字段(客户端看不到存在性位): %q", tool.Description)
+	}
 	schema, ok := tool.InputSchema.(map[string]any)
 	if !ok || schema["type"] != "object" {
 		t.Fatalf("InputSchema 非 object: %#v", tool.InputSchema)

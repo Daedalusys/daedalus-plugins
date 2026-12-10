@@ -139,7 +139,7 @@ func newServer() *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "service.query",
-		Description: "只读查询 systemd 单元属性。\n\n通过 `systemctl show <name>.service` 读取固定白名单内的\n单元属性(ActiveState/SubState/MainPID/LoadState/UnitFileState/\nActiveEnterTimestamp/FragmentPath)。\n\n参数：\n    name: 单元名,省略 .service 后缀时自动补全(例如 'sshd')。\n\n返回：\n    Service 资源的类型化状态对象(kind/name/desired_state/properties/conditions)。",
+		Description: "只读查询 systemd 单元属性。\n\n通过 `systemctl show <name>.service` 读取固定白名单内的\n单元属性(ActiveState/SubState/MainPID/LoadState/UnitFileState/\nActiveEnterTimestamp/FragmentPath)。\n\n参数：\n    name: 单元名,省略 .service 后缀时自动补全(例如 'sshd')。\n\n返回：\n    Service 资源的类型化状态对象(kind/name/desired_state/properties/conditions)\n    + 存在性位 exists:false 表示单元不存在(此时 LoadState=not-found);\n    被 mask 的单元仍存在(exists=true,UnitFileState=masked)。",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
