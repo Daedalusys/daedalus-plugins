@@ -75,7 +75,7 @@ func defaultConfig() *autonomy.Config {
 
 func TestBuildPreviewAutoWhenEnabledButNotRunning(t *testing.T) {
 	cfg := defaultConfig()
-	v, serr := buildPreview("started", "demo.service", domainUser, cfg,
+	v, serr := buildPreview(kindService, "started", "demo.service", domainUser, cfg,
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
@@ -102,7 +102,7 @@ func TestBuildPreviewAutoWhenEnabledButNotRunning(t *testing.T) {
 
 func TestBuildPreviewConfirmCarriesRequiredScope(t *testing.T) {
 	cfg := defaultConfig()
-	v, serr := buildPreview("restarted", "demo.service", domainUser, cfg,
+	v, serr := buildPreview(kindService, "restarted", "demo.service", domainUser, cfg,
 		observation{enabled: true, running: true, known: true})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
@@ -122,7 +122,7 @@ func TestBuildPreviewConfirmCarriesRequiredScope(t *testing.T) {
 // "没漏填 Domain"(漏填会走 fallback 而不是 domain,两者都 human 但原因不同)。
 func TestBuildPreviewClassifiesSystemDomainAsHuman(t *testing.T) {
 	cfg := defaultConfig()
-	v, serr := buildPreview("started", "nginx.service", domainSystem, cfg,
+	v, serr := buildPreview(kindService, "started", "nginx.service", domainSystem, cfg,
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
@@ -140,7 +140,7 @@ func TestBuildPreviewClassifiesSystemDomainAsHuman(t *testing.T) {
 func TestBuildPreviewUnknownObservationIsHuman(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Rules = []autonomy.Rule{{Scope: "systemd:user:start:*", Tier: autonomy.TierAuto}}
-	v, serr := buildPreview("started", "demo.service", domainUser, cfg, observation{})
+	v, serr := buildPreview(kindService, "started", "demo.service", domainUser, cfg, observation{})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
 	}
@@ -210,7 +210,7 @@ func TestHighRiskServiceFromPolicyBecomesDenyName(t *testing.T) {
 		t.Fatalf("policy 的高危名单未并入 deny_names: %v", cfg.DenyNames)
 	}
 
-	v, serr := buildPreview("started", "sshd.service", domainUser, cfg,
+	v, serr := buildPreview(kindService, "started", "sshd.service", domainUser, cfg,
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
@@ -223,7 +223,7 @@ func TestHighRiskServiceFromPolicyBecomesDenyName(t *testing.T) {
 	}
 
 	// 同一份配置下,非高危单元不因合并而失活。
-	v, serr = buildPreview("started", "demo.service", domainUser, cfg,
+	v, serr = buildPreview(kindService, "started", "demo.service", domainUser, cfg,
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
 		t.Fatalf("期望判定成功, 收到 %+v", serr)
@@ -397,4 +397,108 @@ func installFakeTxScript(t *testing.T, body string) string {
 	txBinary = path
 	t.Cleanup(func() { txBinary = old })
 	return path
+}
+
+// Task/container 两种 kind 走同一张描述表:入参校验按 kind 选名称门与动词表,
+// 表外状态(task.absent / container.present)结构化拒绝。
+func TestPreparePreviewAcceptsTaskAndContainer(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       previewIn
+		wantErr  string
+		wantName string
+	}{
+		{"task enabled", previewIn{Kind: kindTask, Name: "backup.timer", DesiredState: "enabled"}, "", "backup.timer"},
+		{"container started", previewIn{Kind: kindContainer, Name: "web", DesiredState: "started"}, "", "web"},
+		{"task absent", previewIn{Kind: kindTask, Name: "backup.timer", DesiredState: "absent"}, "unsupported_desired_state", ""},
+		{"container present", previewIn{Kind: kindContainer, Name: "web", DesiredState: "present"}, "unsupported_desired_state", ""},
+		{"package still rejected", previewIn{Kind: "package", Name: "nginx", DesiredState: "started"}, "unsupported_kind", ""},
+		{"task bare name rejected", previewIn{Kind: kindTask, Name: "backup", DesiredState: "enabled"}, "invalid_name", ""},
+		{"task .service rejected", previewIn{Kind: kindTask, Name: "backup.service", DesiredState: "enabled"}, "invalid_name", ""},
+		{"container leading dash rejected", previewIn{Kind: kindContainer, Name: "-web", DesiredState: "started"}, "invalid_name", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, serr := preparePreview(tc.in)
+			if tc.wantErr != "" {
+				if serr == nil || serr.Error != tc.wantErr {
+					t.Fatalf("期望错误 %q, 收到 %+v", tc.wantErr, serr)
+				}
+				return
+			}
+			if serr != nil {
+				t.Fatalf("期望通过, 收到 %+v", serr)
+			}
+			if got != tc.wantName {
+				t.Fatalf("归一后名字 = %q, 期望 %q", got, tc.wantName)
+			}
+		})
+	}
+}
+
+// task 没有只读观测 ⇒ Known=false ⇒ 命中属性未知闸门 ⇒ 恒第三档(human)。
+func TestBuildPreviewTaskIsHumanTier(t *testing.T) {
+	v, serr := buildPreview(kindTask, "enabled", "backup.timer", domainUser, defaultConfig(), observation{})
+	if serr != nil {
+		t.Fatalf("判定失败: %+v", serr)
+	}
+	if v.Tier != string(autonomy.TierHuman) || v.Reason != autonomy.ReasonFallback {
+		t.Fatalf("期望 human/fallback, 收到 %s/%s", v.Tier, v.Reason)
+	}
+	if v.Scope != "systemd:user:enable:backup.timer" {
+		t.Fatalf("scope = %q", v.Scope)
+	}
+	if v.Adapter != adapterTaskSet {
+		t.Fatalf("adapter = %q", v.Adapter)
+	}
+	if want := []string{"systemctl", "--user", "enable", "backup.timer"}; !reflect.DeepEqual(v.Argv, want) {
+		t.Fatalf("argv = %v, 期望 %v", v.Argv, want)
+	}
+	if v.Attributes.Known {
+		t.Fatal("attributes.known 应如实为 false")
+	}
+}
+
+// container 作用域恒三段(不带域),否则 autonomy.ParseScope 会直接失败。
+func TestBuildPreviewContainerIsHumanTier(t *testing.T) {
+	v, serr := buildPreview(kindContainer, "started", "web", domainUser, defaultConfig(), observation{})
+	if serr != nil {
+		t.Fatalf("判定失败: %+v", serr)
+	}
+	if v.Tier != string(autonomy.TierHuman) {
+		t.Fatalf("期望 human, 收到 %s/%s", v.Tier, v.Reason)
+	}
+	if v.Scope != "podman:start:web" {
+		t.Fatalf("scope = %q", v.Scope)
+	}
+	if v.Adapter != adapterContainerSet {
+		t.Fatalf("adapter = %q", v.Adapter)
+	}
+	if v.Attributes.Domain != domainUser || v.Attributes.Known {
+		t.Fatalf("attributes = %+v", v.Attributes)
+	}
+	if want := []string{"podman", "start", "web"}; !reflect.DeepEqual(v.Argv, want) {
+		t.Fatalf("argv = %v, 期望 %v", v.Argv, want)
+	}
+	if _, err := autonomy.ParseScope(v.Scope); err != nil {
+		t.Fatalf("container 作用域 %q 不可解析: %v", v.Scope, err)
+	}
+}
+
+// 既有 service 行为回归断言:enabled + 未运行 ⇒ auto/preset, argv 与作用域不变。
+func TestBuildPreviewServiceUnchanged(t *testing.T) {
+	v, serr := buildPreview(kindService, "started", "demo.service", domainUser, defaultConfig(),
+		observation{enabled: true, running: false, known: true})
+	if serr != nil {
+		t.Fatalf("判定失败: %+v", serr)
+	}
+	if v.Tier != string(autonomy.TierAuto) || v.Reason != autonomy.ReasonPreset {
+		t.Fatalf("期望 auto/preset, 收到 %s/%s", v.Tier, v.Reason)
+	}
+	if v.Adapter != adapterServiceSet || v.Kind != kindService {
+		t.Fatalf("kind/adapter = %s/%s", v.Kind, v.Adapter)
+	}
+	if want := []string{"systemctl", "--user", "start", "demo.service"}; !reflect.DeepEqual(v.Argv, want) {
+		t.Fatalf("argv = %v, 期望 %v", v.Argv, want)
+	}
 }

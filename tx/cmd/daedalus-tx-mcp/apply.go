@@ -104,7 +104,7 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 
 	// 属性在每次 apply 时重新观测:签发时的判定结果不算数。
 	obs := observeUnit(unit)
-	view, serr := buildPreview(in.DesiredState, unit, domainUser, cfg, obs)
+	view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 	if serr != nil {
 		rej := &applyRejection{Error: serr.Error, Reason: serr.Detail}
 		args["error"] = serr.Error

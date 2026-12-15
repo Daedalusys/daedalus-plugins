@@ -39,7 +39,7 @@ func TestServiceVerbTableRoundTrip(t *testing.T) {
 				t.Fatalf("动词 %q 应翻回期望状态 %q, 实际 %q(存在=%v)", c.verb, c.desiredState, back, ok)
 			}
 
-			view, serr := buildPreview(c.desiredState, "demo.service", domainUser, defaultConfig(),
+			view, serr := buildPreview(kindService, c.desiredState, "demo.service", domainUser, defaultConfig(),
 				observation{enabled: true, running: false, known: true})
 			if serr != nil {
 				t.Fatalf("判定失败: %+v", serr)
@@ -66,7 +66,7 @@ func TestTransactionKeysAreDerivedFromArgv(t *testing.T) {
 	for _, c := range serviceVerbCases {
 		t.Run(c.desiredState, func(t *testing.T) {
 			f := newApplyFixture(t, obsEnabledStopped)
-			view, serr := buildPreview(c.desiredState, "demo.service", domainUser, defaultConfig(),
+			view, serr := buildPreview(kindService, c.desiredState, "demo.service", domainUser, defaultConfig(),
 				observation{enabled: true, running: false, known: true})
 			if serr != nil {
 				t.Fatalf("判定失败: %+v", serr)
@@ -101,7 +101,7 @@ func TestTransactionKeysAreDerivedFromArgv(t *testing.T) {
 // 反解不出两键的 argv 一律拒绝执行:绝不退回请求里的期望状态去猜。
 func TestTransactionRejectsArgvWithoutTwoKeys(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
-	view, serr := buildPreview("started", "demo.service", domainUser, defaultConfig(),
+	view, serr := buildPreview(kindService, "started", "demo.service", domainUser, defaultConfig(),
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
 		t.Fatalf("判定失败: %+v", serr)

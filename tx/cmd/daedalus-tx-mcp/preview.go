@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
@@ -70,46 +71,73 @@ type observation struct {
 	known   bool
 }
 
-// preparePreview 校验入参并原样回显单元名。kind 与动词集都是封闭的:表外一律拒绝。
-func preparePreview(in previewIn) (unit string, serr *structuredError) {
-	if in.Kind != kindService {
+// preparePreview 校验入参并返回归一后的目标名。kind、动词集、名称门都按 kind
+// 描述表取:表外 kind 与表外期望状态一律结构化拒绝,名称一律原样回显(不补后缀)。
+func preparePreview(in previewIn) (name string, serr *structuredError) {
+	spec, ok := lookupKind(in.Kind)
+	if !ok {
 		return "", &structuredError{
 			Error:  "unsupported_kind",
-			Detail: fmt.Sprintf("v1 只接 kind=service,收到 %q", in.Kind),
+			Detail: fmt.Sprintf("本批只接 kind=service/task/container,收到 %q", in.Kind),
 		}
 	}
-	if _, ok := verbForDesiredState(in.DesiredState); !ok {
+	if _, ok := spec.Verbs[in.DesiredState]; !ok {
 		return "", &structuredError{
 			Error:  "unsupported_desired_state",
-			Detail: fmt.Sprintf("v1 动词集为 started/stopped/restarted/enabled/disabled,收到 %q", in.DesiredState),
+			Detail: fmt.Sprintf("kind=%s 的期望状态词表为 %v,收到 %q", in.Kind, verbList(spec), in.DesiredState),
 		}
 	}
-	unit, err := normalizeUnitName(in.Name)
+	name, err := spec.Normalize(in.Name)
 	if err != nil {
 		return "", &structuredError{Error: "invalid_name", Detail: err.Error()}
 	}
-	return unit, nil
+	return name, nil
 }
 
-// buildPreview 是纯判定:作用域与属性都由调用方给出。domain 是 Attributes.Domain
-// 的唯一赋值点 —— 必须显式传 user/system,零值会让所有对象静默降级到第三档。
-func buildPreview(desiredState, unit, domain string, cfg *autonomy.Config, obs observation) (previewView, *structuredError) {
-	verb, ok := verbForDesiredState(desiredState)
+// verbList 把某 kind 的期望状态词表列成可读清单(拒绝详情用)。
+func verbList(spec kindSpec) []string {
+	states := make([]string, 0, len(spec.Verbs))
+	for desiredState := range spec.Verbs {
+		states = append(states, desiredState)
+	}
+	sort.Strings(states)
+	return states
+}
+
+// buildPreview 是纯判定:作用域与属性都由调用方给出。kind 决定作用域形状、
+// argv 形态与适配器;属性域恒为 user(域闸门靠它过),Known 由调用方给的观测决定。
+//
+// domain 只对 service 有意义:system 域只出现在第三档提案里给人看,去掉 --user
+// 才是可直接执行的形态。task 恒 user 域,container 的作用域不带域(三段串)。
+func buildPreview(kind, desiredState, name, domain string, cfg *autonomy.Config, obs observation) (previewView, *structuredError) {
+	spec, ok := lookupKind(kind)
+	if !ok {
+		return previewView{}, &structuredError{
+			Error:  "unsupported_kind",
+			Detail: fmt.Sprintf("本批只接 kind=service/task/container,收到 %q", kind),
+		}
+	}
+	verb, ok := spec.Verbs[desiredState]
 	if !ok {
 		// 防御直调者:权威入参校验在 tools.go 的入参面,这里只保证判定函数自身
 		// 不会拿空动词组装出看起来可执行的 argv。
 		return previewView{}, &structuredError{
 			Error:  "unsupported_desired_state",
-			Detail: fmt.Sprintf("v1 动词集为 started/stopped/restarted/enabled/disabled,收到 %q", desiredState),
+			Detail: fmt.Sprintf("kind=%s 的期望状态词表为 %v,收到 %q", kind, verbList(spec), desiredState),
 		}
 	}
 
-	scope := autonomy.Scope{Runtime: "systemd", Domain: domain, Action: verb, Target: unit}
+	scope := spec.scope(verb, name)
 	attrs := autonomy.Attributes{
-		Domain:  domain,
+		Domain:  domainUser,
 		Enabled: obs.enabled,
 		Running: obs.running,
 		Known:   obs.known,
+	}
+	if spec.Kind == kindService {
+		// service 是唯一可选域的 kind:system 域只出现在第三档提案里。
+		scope.Domain = domain
+		attrs.Domain = domain
 	}
 	decision := cfg.Classify(scope, attrs)
 
@@ -117,18 +145,28 @@ func buildPreview(desiredState, unit, domain string, cfg *autonomy.Config, obs o
 	if required == nil {
 		required = []string{}
 	}
+	argv, ok := spec.Argv(desiredState, name)
+	if !ok {
+		return previewView{}, &structuredError{
+			Error:  "unsupported_desired_state",
+			Detail: fmt.Sprintf("kind=%s 的期望状态词表为 %v,收到 %q", kind, verbList(spec), desiredState),
+		}
+	}
+	if spec.Kind == kindService && domain != domainUser {
+		argv = systemctlArgv(domain, verb, name)
+	}
 	return previewView{
-		Kind:          kindService,
-		Name:          unit,
+		Kind:          spec.Kind,
+		Name:          name,
 		DesiredState:  desiredState,
-		Adapter:       adapterServiceSet,
+		Adapter:       spec.Adapter,
 		Scope:         scope.String(),
 		Tier:          string(decision.Tier),
 		Reason:        decision.Reason,
 		RequiredScope: required,
-		Argv:          systemctlArgv(domain, verb, unit),
+		Argv:          argv,
 		Attributes: previewAttributes{
-			Domain: domain,
+			Domain: attrs.Domain,
 			// reason==deny 当前等价于"命中危险名单":Classify 只在名单命中处给出
 			// deny。这个反推依赖 SDK 的 reason 唯一性,不再成立时须改成显式命中判定。
 			HighRisk: decision.Reason == autonomy.ReasonDeny,

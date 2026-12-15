@@ -73,7 +73,14 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		}
 		// v1 只寻址 systemd 用户域:service.set 适配器 argv 恒 --user,
 		// service-observe 也只看用户域;system 域无从观测,自然落第三档。
-		view, serr := buildPreview(in.DesiredState, unit, domainUser, cfg, observeUnit(unit))
+		//
+		// 只读观测只有 service 有:task/container 没有观测命令,恒传空观测,
+		// 让判定落到属性未知闸门(恒第三档)。
+		obs := observation{}
+		if in.Kind == kindService {
+			obs = observeUnit(unit)
+		}
+		view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 		if serr != nil {
 			return errorResult(serr), nil, nil
 		}

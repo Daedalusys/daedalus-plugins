@@ -136,7 +136,7 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 			})
 		}
 		// 属性在回滚前重新观测:签发/首次执行时的档位不算数。
-		view, serr := buildPreview(stepArgs.DesiredState, unit, domainUser, cfg, observeUnit(unit))
+		view, serr := buildPreview(kindService, stepArgs.DesiredState, unit, domainUser, cfg, observeUnit(unit))
 		if serr != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
