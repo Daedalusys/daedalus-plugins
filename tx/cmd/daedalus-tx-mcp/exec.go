@@ -53,17 +53,18 @@ func runTx(args ...string) (stdout, stderr string, rc int, err error) {
 // 此校验 —— 一个不合格的 tx-id 拼进下一步 argv 就是在猜事务。
 var txIDPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
-// serviceSetStep 是 service.set 的步骤 args:两键锁定 schema。用结构体而非 map,
-// 键序稳定(propose 的 argv 逐字可复现),且不会顺手多写一个键被适配器拒绝。
-type serviceSetStep struct {
+// setStep 是步骤 args:两键锁定 schema(service/task/container 三者同形)。
+// 用结构体而非 map,键序稳定(propose 的 argv 逐字可复现),且不会顺手多写一个键
+// 被适配器拒绝。
+type setStep struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 }
 
-// runServiceSetTransaction 走完 core CLI 的三步事务:begin → propose → apply。
-// 返回 tx-id 供审计串接。任何一步失败都返回错误:部分成功的事务不能当成功报告,
-// 调用方读 tx-status 去查实际状态。
-func runServiceSetTransaction(unit, desiredState string) (string, error) {
+// runSetTransaction 走完 core CLI 的三步事务:begin → propose → apply。
+// adapter 由 kind 描述表给出;返回 tx-id 供审计串接。任何一步失败都返回错误:
+// 部分成功的事务不能当成功报告,调用方读 tx-status 去查实际状态。
+func runSetTransaction(adapter, name, desiredState string) (string, error) {
 	stdout, stderrText, rc, err := runTx("begin")
 	if err != nil {
 		return "", fmt.Errorf("daedalus-tx begin 进程故障: %w", err)
@@ -81,11 +82,11 @@ func runServiceSetTransaction(unit, desiredState string) (string, error) {
 		return "", fmt.Errorf("daedalus-tx begin 返回的 tx_id 非法: %q", begin.TxID)
 	}
 
-	stepJSON, err := json.Marshal(serviceSetStep{Name: unit, DesiredState: desiredState})
+	stepJSON, err := json.Marshal(setStep{Name: name, DesiredState: desiredState})
 	if err != nil {
-		return "", fmt.Errorf("序列化 service.set 参数失败: %w", err)
+		return "", fmt.Errorf("序列化事务步骤参数失败: %w", err)
 	}
-	stdout, stderrText, rc, err = runTx("propose", begin.TxID, adapterServiceSet, string(stepJSON))
+	stdout, stderrText, rc, err = runTx("propose", begin.TxID, adapter, string(stepJSON))
 	if err != nil {
 		return "", fmt.Errorf("daedalus-tx propose 进程故障: %w", err)
 	}

@@ -48,10 +48,14 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "tx_preview",
 		Description: "只读预览一次受控变更:判定档位(auto/confirm/human)、命中的规则来源、" +
-			"所需作用域、将执行的 argv 与机器自动查的属性快照。零副作用(只读 systemctl 观测,不建事务、不落盘)。\n\n" +
-			"参数:\n    kind: 对象类型,本阶段只接 service。\n" +
-			"    name: systemd 用户域单元名,必须以 .service 结尾(不做隐式补后缀)。\n" +
-			"    desired_state: started/stopped/restarted/enabled/disabled(reload 不在词表内)。\n\n" +
+			"所需作用域、将执行的 argv 与机器自动查的属性快照。零副作用(只读观测,不建事务、不落盘)。\n\n" +
+			"支持三种 kind:service(systemd 单元)、task(systemd user 域 timer)、container(rootless podman 容器)。\n" +
+			"task 与 container 没有只读观测 ⇒ 属性未知 ⇒ 恒落 human 档(每次都需人批准);\n" +
+			"task.absent 与 container.present 不在 MCP 面(复合路径/空动词没有可如实描述的 argv)。\n\n" +
+			"参数:\n    kind: 对象类型,service|task|container。\n" +
+			"    name: service 必须以 .service 结尾;task 必须以 .timer 结尾;container 是容器名(都不做隐式补后缀)。\n" +
+			"    desired_state: service=started/stopped/restarted/enabled/disabled;" +
+			"task=enabled/disabled;container=started/stopped/absent。\n\n" +
 			"返回:\n    {kind,name,desired_state,adapter,scope,tier,reason,required_scope[],argv[],attributes{domain,high_risk,enabled,running,known}}。",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -59,9 +63,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 				// 不用 enum 把 kind/动作拦在 schema 层:设计要求拒绝面统一返回
 				// 结构化原因(unsupported_kind / unsupported_desired_state),而不是
 				// 各客户端文案不同的 schema 校验错误。
-				"kind":          {Type: "string", Description: "对象类型(本阶段只接 service)。"},
-				"name":          {Type: "string", Description: "systemd 用户域单元名,必须以 .service 结尾。"},
-				"desired_state": {Type: "string", Description: "期望状态:started/stopped/restarted/enabled/disabled。"},
+				"kind":          {Type: "string", Description: "对象类型:service|task|container。"},
+				"name":          {Type: "string", Description: "目标名:service 以 .service 结尾;task 以 .timer 结尾;container 用容器名字符集(不做隐式补后缀)。"},
+				"desired_state": {Type: "string", Description: "期望状态:service=started/stopped/restarted/enabled/disabled;task=enabled/disabled;container=started/stopped/absent。"},
 			},
 			Required: []string{"kind", "name", "desired_state"},
 		},
@@ -73,7 +77,14 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		}
 		// v1 只寻址 systemd 用户域:service.set 适配器 argv 恒 --user,
 		// service-observe 也只看用户域;system 域无从观测,自然落第三档。
-		view, serr := buildPreview(in.DesiredState, unit, domainUser, cfg, observeUnit(unit))
+		//
+		// 只读观测只有 service 有:task/container 没有观测命令,恒传空观测,
+		// 让判定落到属性未知闸门(恒第三档)。
+		obs := observation{}
+		if in.Kind == kindService {
+			obs = observeUnit(unit)
+		}
+		view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 		if serr != nil {
 			return errorResult(serr), nil, nil
 		}
@@ -95,9 +106,14 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 			"批准还是一次性的:用掉之后这份批准就作废(执行失败也一样,失败要人重新批),\n" +
 			"再用会返回 approval_consumed。批准记录里带着请求者,只对申请这条待办的那位执行者\n" +
 			"生效;别人拿着它不是批给你的(approval_for_other_user)。\n\n" +
-			"参数:\n    kind: 对象类型,本阶段只接 service。\n" +
-			"    name: systemd 用户域单元名,必须以 .service 结尾(不做隐式补后缀)。\n" +
-			"    desired_state: started/stopped/restarted/enabled/disabled。\n" +
+			"支持三种 kind:service(systemd 单元)、task(systemd user 域 timer)、container(rootless podman 容器)。\n" +
+			"task 与 container 没有只读观测 ⇒ 属性未知 ⇒ 恒落 human 档(每次需人批准),且其回滚只能由人执行 " +
+			"`daedalus-tx rollback`(MCP 的 tx_rollback 会整笔拒绝)。\n" +
+			"task.absent 与 container.present 不在 MCP 面。\n\n" +
+			"参数:\n    kind: 对象类型,service|task|container。\n" +
+			"    name: service 必须以 .service 结尾;task 必须以 .timer 结尾;container 是容器名(都不做隐式补后缀)。\n" +
+			"    desired_state: service=started/stopped/restarted/enabled/disabled;" +
+			"task=enabled/disabled;container=started/stopped/absent。\n" +
 			"    grant_id: 可选,第二档所需的条子 id(条子文件在 /run/daedalus/grants)。\n" +
 			"    actor: 可选,客户端自报身份,只作审计线索,不参与判定。\n\n" +
 			"返回(成功):{tx_id,tier,outcome:\"applied|noop\",grant_id?,pending_id?,approved_by?}。\n" +
@@ -111,9 +127,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"kind":          {Type: "string", Description: "对象类型(本阶段只接 service)。"},
-				"name":          {Type: "string", Description: "systemd 用户域单元名,必须以 .service 结尾。"},
-				"desired_state": {Type: "string", Description: "期望状态:started/stopped/restarted/enabled/disabled。"},
+				"kind":          {Type: "string", Description: "对象类型:service|task|container。"},
+				"name":          {Type: "string", Description: "目标名:service 以 .service 结尾;task 以 .timer 结尾;container 用容器名字符集(不做隐式补后缀)。"},
+				"desired_state": {Type: "string", Description: "期望状态:service=started/stopped/restarted/enabled/disabled;task=enabled/disabled;container=started/stopped/absent。"},
 				"grant_id":      {Type: "string", Description: "授权条子 id(第二档)。"},
 				"actor":         {Type: "string", Description: "客户端自报身份,仅作审计线索。"},
 			},

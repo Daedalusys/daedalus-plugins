@@ -106,16 +106,18 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 				Detail:  shortErrText(err),
 			})
 		}
-		if step.Adapter != adapterServiceSet {
+		// 步骤适配器反查 kind:未知适配器 fail-closed(不猜目标)。
+		spec, ok := kindForAdapter(step.Adapter)
+		if !ok {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
 				TxID:    in.TxID,
 				Outcome: "denied",
 				Reason:  "步骤适配器不在本工具可判定的范围内",
-				Detail:  "只支持 " + adapterServiceSet + ",收到 " + step.Adapter,
+				Detail:  "只支持 service.set/task.set/container.set,收到 " + step.Adapter,
 			})
 		}
-		var stepArgs serviceSetStep
+		var stepArgs setStep
 		if err := json.Unmarshal(step.Args, &stepArgs); err != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
@@ -125,18 +127,24 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 				Detail:  shortErrText(err),
 			})
 		}
-		unit, err := normalizeUnitName(stepArgs.Name)
+		// 名称门按 kind 取:各 kind 的名字形态不同(单元/timer/容器名)。
+		name, err := spec.Normalize(stepArgs.Name)
 		if err != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
 				TxID:    in.TxID,
 				Outcome: "denied",
-				Reason:  "步骤目标不是可判定的 service 单元",
+				Reason:  "步骤目标不是可判定的 " + spec.Kind + " 对象",
 				Detail:  shortErrText(err),
 			})
 		}
 		// 属性在回滚前重新观测:签发/首次执行时的档位不算数。
-		view, serr := buildPreview(stepArgs.DesiredState, unit, domainUser, cfg, observeUnit(unit))
+		// 只读观测只有 service 有:task/container 恒空观测 ⇒ 恒第三档 ⇒ 整笔拒绝。
+		obs := observation{}
+		if spec.Kind == kindService {
+			obs = observeUnit(name)
+		}
+		view, serr := buildPreview(spec.Kind, stepArgs.DesiredState, name, domainUser, cfg, obs)
 		if serr != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
