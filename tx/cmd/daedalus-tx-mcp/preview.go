@@ -16,8 +16,6 @@ import (
 )
 
 const (
-	kindService       = "service"
-	adapterServiceSet = "service.set"
 	// 域只取这两个字面值:Classify 只认字面 "user",其余(含空串、大小写变体)
 	// 一律按最严处理,所以构造 Attributes 时必须显式赋值。
 	domainUser = "user"
@@ -29,47 +27,6 @@ const (
 // unitNamePattern 与 core 的 service.set 名称门逐字一致:字母数字下划线点 @ 连字符。
 // 首字符排除 '-' —— 前导中划线会被 systemctl 当选项解析(argv 注入面在源头即不存在)。
 var unitNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$`)
-
-// serviceVerbSpec 是 v1 封闭动词集的一行:期望状态与 systemctl 动词一一对应。
-type serviceVerbSpec struct {
-	desiredState string
-	verb         string
-}
-
-// serviceVerbSpecs 是 v1 封闭动词集到 systemctl 动词的映射,**唯一事实源**。
-// reload 被 service.set 适配器逐字拒绝,故不在表内;表外动作"不认识就不做"。
-//
-// 为什么只有一张表:批准指纹覆盖的是 argv,propose 覆盖的是两键(name +
-// desired_state)。两张表各改一处,批准就会静默覆盖另一个动作 —— 所以
-// 正反两个方向(期望状态→动词、动词→期望状态)都从这里派生。
-var serviceVerbSpecs = []serviceVerbSpec{
-	{desiredState: "started", verb: "start"},
-	{desiredState: "stopped", verb: "stop"},
-	{desiredState: "restarted", verb: "restart"},
-	{desiredState: "enabled", verb: "enable"},
-	{desiredState: "disabled", verb: "disable"},
-}
-
-// verbForDesiredState 把期望状态翻成 systemctl 动词;表外一律不认。
-func verbForDesiredState(desiredState string) (string, bool) {
-	for _, spec := range serviceVerbSpecs {
-		if spec.desiredState == desiredState {
-			return spec.verb, true
-		}
-	}
-	return "", false
-}
-
-// desiredStateForVerb 把 systemctl 动词翻回期望状态。执行侧从"被批准的 argv"
-// 反解意图时走这条路,与 verbForDesiredState 互为逆运算。
-func desiredStateForVerb(verb string) (string, bool) {
-	for _, spec := range serviceVerbSpecs {
-		if spec.verb == verb {
-			return spec.desiredState, true
-		}
-	}
-	return "", false
-}
 
 type previewIn struct {
 	Kind         string `json:"kind"`
@@ -189,34 +146,6 @@ func systemctlArgv(domain, verb, unit string) []string {
 		return []string{"systemctl", "--user", verb, unit}
 	}
 	return []string{"systemctl", verb, unit}
-}
-
-// serviceSetIntent 是"被批准的 argv"反解出来的执行意图:单元名 + 期望状态。
-type serviceSetIntent struct {
-	unit         string
-	desiredState string
-}
-
-// serviceSetIntentFromArgv 从待执行的 argv 反解出 service.set 的两键。
-//
-// 这是"批准"与"执行"的结构性绑定点:人批准的是 argv,事务走的是两键,
-// 两者若各算各的,改一处就会批准另一个动作。这里只认 v1 的用户域形态
-// (systemctl --user <verb> <unit>),反解不出就返回 false —— 调用方必须
-// fail-closed,绝不退回请求里的 desired_state。
-func serviceSetIntentFromArgv(argv []string) (serviceSetIntent, bool) {
-	if len(argv) != 4 || argv[0] != "systemctl" || argv[1] != "--user" {
-		return serviceSetIntent{}, false
-	}
-	desiredState, ok := desiredStateForVerb(argv[2])
-	if !ok {
-		return serviceSetIntent{}, false
-	}
-	// 单元名再过一遍名称门:argv 是待批准的文本,不是可信输入。
-	unit, err := normalizeUnitName(argv[3])
-	if err != nil {
-		return serviceSetIntent{}, false
-	}
-	return serviceSetIntent{unit: unit, desiredState: desiredState}, true
 }
 
 // normalizeUnitName 是单元名门:只接受 .service 结尾的名字,原样回显。
