@@ -64,6 +64,8 @@ type setStep struct {
 // runSetTransaction 走完 core CLI 的三步事务:begin → propose → apply。
 // adapter 由 kind 描述表给出;返回 tx-id 供审计串接。任何一步失败都返回错误:
 // 部分成功的事务不能当成功报告,调用方读 tx-status 去查实际状态。
+// 返回 (txID, err):txID 只要 begin 成功了就非空 —— propose/apply 失败时它也必须
+// 交还调用方,否则磁盘上会留下一个审计里指不到的孤儿事务。
 func runSetTransaction(adapter, name, desiredState string) (string, error) {
 	stdout, stderrText, rc, err := runTx("begin")
 	if err != nil {
@@ -84,22 +86,22 @@ func runSetTransaction(adapter, name, desiredState string) (string, error) {
 
 	stepJSON, err := json.Marshal(setStep{Name: name, DesiredState: desiredState})
 	if err != nil {
-		return "", fmt.Errorf("序列化事务步骤参数失败: %w", err)
+		return begin.TxID, fmt.Errorf("序列化事务步骤参数失败: %w", err)
 	}
 	stdout, stderrText, rc, err = runTx("propose", begin.TxID, adapter, string(stepJSON))
 	if err != nil {
-		return "", fmt.Errorf("daedalus-tx propose 进程故障: %w", err)
+		return begin.TxID, fmt.Errorf("daedalus-tx propose 进程故障: %w", err)
 	}
 	if rc != 0 {
-		return "", cliFailure("propose", rc, stdout, stderrText)
+		return begin.TxID, cliFailure("propose", rc, stdout, stderrText)
 	}
 
 	stdout, stderrText, rc, err = runTx("apply", begin.TxID)
 	if err != nil {
-		return "", fmt.Errorf("daedalus-tx apply 进程故障: %w", err)
+		return begin.TxID, fmt.Errorf("daedalus-tx apply 进程故障: %w", err)
 	}
 	if rc != 0 {
-		return "", cliFailure("apply", rc, stdout, stderrText)
+		return begin.TxID, cliFailure("apply", rc, stdout, stderrText)
 	}
 	return begin.TxID, nil
 }

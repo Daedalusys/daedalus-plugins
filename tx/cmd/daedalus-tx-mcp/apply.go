@@ -186,13 +186,20 @@ func runTransaction(view previewView, args map[string]any) (applyView, *applyRej
 	}
 	txID, err := runSetTransaction(spec.Adapter, intent.Name, intent.DesiredState)
 	if err != nil {
+		// begin 成功过就有 journal 在盘上:tx id 必须进审计与拒绝体,
+		// 否则失败的那次调用与孤儿事务之间没有任何可查的线索。
+		detail := shortErrText(err)
+		if txID != "" {
+			args["tx_id"] = txID
+			detail += "(tx_id=" + txID + ")"
+		}
 		args["error"] = shortErrText(err)
 		recordAudit(toolApply, "error", args, err)
 		return applyView{}, &applyRejection{
 			Error:  codeTxFailed,
 			Tier:   view.Tier,
 			Reason: "执行失败,事务未完成",
-			Detail: shortErrText(err),
+			Detail: detail,
 		}
 	}
 	args["tx_id"] = txID
