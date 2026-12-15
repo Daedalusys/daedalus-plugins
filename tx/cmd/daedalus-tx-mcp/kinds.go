@@ -208,24 +208,28 @@ func desiredStateForVerbIn(verbs map[string]string, verb string) (string, bool) 
 	return "", false
 }
 
-// serviceSetIntent 是"被批准的 argv"反解出来的执行意图:单元名 + 期望状态。
-type serviceSetIntent struct {
-	unit         string
-	desiredState string
+// intent 是"被批准的 argv"反解出来的执行意图:kind + 目标名 + 期望状态。
+type intent struct {
+	Kind         string
+	Name         string
+	DesiredState string
 }
 
-// serviceSetIntentFromArgv 从待执行的 argv 反解出 service.set 的两键。
+// intentFromArgv 按 kind 从待执行的 argv 反解出事务两键。
 //
 // 这是"批准"与"执行"的结构性绑定点:人批准的是 argv,事务走的是两键,
-// 两者若各算各的,改一处就会批准另一个动作。这里只认用户域形态
-// (systemctl --user <verb> <unit>),反解不出就返回 false —— 调用方必须
-// fail-closed,绝不退回请求里的 desired_state。
-func serviceSetIntentFromArgv(argv []string) (serviceSetIntent, bool) {
-	name, desiredState, ok := serviceKindSpec.Intent(argv)
+// 两者若各算各的,改一处就会批准另一个动作。反解不出就返回 false ——
+// 调用方必须 fail-closed,绝不退回请求里的 desired_state。
+func intentFromArgv(kind string, argv []string) (intent, bool) {
+	spec, ok := lookupKind(kind)
 	if !ok {
-		return serviceSetIntent{}, false
+		return intent{}, false
 	}
-	return serviceSetIntent{unit: name, desiredState: desiredState}, true
+	name, desiredState, ok := spec.Intent(argv)
+	if !ok {
+		return intent{}, false
+	}
+	return intent{Kind: spec.Kind, Name: name, DesiredState: desiredState}, true
 }
 
 // normalizeTimerName 是 task 名称门:必须显式以 .timer 结尾,原样回显。

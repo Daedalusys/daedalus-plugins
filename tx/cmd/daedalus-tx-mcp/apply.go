@@ -103,7 +103,11 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	}
 
 	// 属性在每次 apply 时重新观测:签发时的判定结果不算数。
-	obs := observeUnit(unit)
+	// 只读观测只有 service 有:task/container 恒传空观测(恒第三档)。
+	obs := observation{}
+	if in.Kind == kindService {
+		obs = observeUnit(unit)
+	}
 	view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 	if serr != nil {
 		rej := &applyRejection{Error: serr.Error, Reason: serr.Detail}
@@ -115,10 +119,10 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	args["scope"] = view.Scope
 	args["decision_path"] = []string{view.Reason}
 
-	// 事务的两键必须与"将被批准的 argv"同源:从这里往下,单元名与期望状态
+	// 事务的两键必须与"将被批准的 argv"同源:从这里往下,目标名与期望状态
 	// 一律取 argv 反解出来的值,不再抄请求里的字面量 —— 否则改了动词表,
 	// 批准的是一条命令、执行的却是另一个动作。
-	intent, ok := serviceSetIntentFromArgv(view.Argv)
+	intent, ok := intentFromArgv(in.Kind, view.Argv)
 	if !ok {
 		args["error"] = codeTxFailed
 		recordAudit(toolApply, "denied", args, nil)
@@ -129,10 +133,10 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 			Detail: fmt.Sprintf("argv=%v", view.Argv),
 		}
 	}
-	view.Name = intent.unit
-	view.DesiredState = intent.desiredState
-	args["name"] = intent.unit
-	args["desired_state"] = intent.desiredState
+	view.Name = intent.Name
+	view.DesiredState = intent.DesiredState
+	args["name"] = intent.Name
+	args["desired_state"] = intent.DesiredState
 
 	// 幂等先于档位分派:没有任何变更发生,也就没有需要授权的动作。
 	if alreadyInDesiredState(view.DesiredState, obs) {
@@ -162,7 +166,7 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 // 里抄:批准与执行必须是同一件事的两种写法,否则改了动词表就会批准另一个动作。
 // 反解不出来就拒绝 —— 绝不猜,更不能退回请求里的期望状态。
 func runTransaction(view previewView, args map[string]any) (applyView, *applyRejection) {
-	intent, ok := serviceSetIntentFromArgv(view.Argv)
+	intent, ok := intentFromArgv(view.Kind, view.Argv)
 	if !ok {
 		return deny(args, &applyRejection{
 			Error:  codeTxFailed,
@@ -171,7 +175,16 @@ func runTransaction(view previewView, args map[string]any) (applyView, *applyRej
 			Detail: fmt.Sprintf("argv=%v", view.Argv),
 		})
 	}
-	txID, err := runServiceSetTransaction(intent.unit, intent.desiredState)
+	spec, ok := lookupKind(intent.Kind)
+	if !ok {
+		return deny(args, &applyRejection{
+			Error:  codeTxFailed,
+			Tier:   view.Tier,
+			Reason: "事务目标 kind 不在支持范围内,拒绝执行",
+			Detail: fmt.Sprintf("kind=%q", intent.Kind),
+		})
+	}
+	txID, err := runSetTransaction(spec.Adapter, intent.Name, intent.DesiredState)
 	if err != nil {
 		args["error"] = shortErrText(err)
 		recordAudit(toolApply, "error", args, err)

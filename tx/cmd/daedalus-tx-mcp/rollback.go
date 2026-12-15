@@ -115,7 +115,7 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 				Detail:  "只支持 " + adapterServiceSet + ",收到 " + step.Adapter,
 			})
 		}
-		var stepArgs serviceSetStep
+		var stepArgs setStep
 		if err := json.Unmarshal(step.Args, &stepArgs); err != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
