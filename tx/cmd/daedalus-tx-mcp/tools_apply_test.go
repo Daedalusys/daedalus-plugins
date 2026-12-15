@@ -955,3 +955,63 @@ func TestTxApplyRejectsSymlinkedApprovalRecord(t *testing.T) {
 	}
 	requireNoChanges(t, readCalls(t, f.calls))
 }
+
+// 工具描述是人读的那一面:必须点明三种 kind 的形状与"task/container 恒需人批准",
+// 否则客户端只会照着 service 的形状去猜另外两种 kind。
+func TestToolDescriptionsCoverTaskAndContainer(t *testing.T) {
+	session, closeSession := connectTestSession(t, defaultConfig())
+	defer closeSession()
+
+	res, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	descriptions := map[string]string{}
+	fields := map[string]map[string]string{}
+	for _, tool := range res.Tools {
+		descriptions[tool.Name] = tool.Description
+		fields[tool.Name] = map[string]string{}
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("序列化 %s 的 inputSchema: %v", tool.Name, err)
+		}
+		var schema struct {
+			Properties map[string]struct {
+				Description string `json:"description"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatalf("解析 %s 的 inputSchema: %v", tool.Name, err)
+		}
+		for name, prop := range schema.Properties {
+			fields[tool.Name][name] = prop.Description
+		}
+	}
+
+	for _, name := range []string{"tx_preview", "tx_apply"} {
+		desc, ok := descriptions[name]
+		if !ok {
+			t.Fatalf("未见工具 %s", name)
+		}
+		for _, want := range []string{"service", "task", "container"} {
+			if !strings.Contains(desc, want) {
+				t.Fatalf("%s 的描述未提到 %s: %q", name, want, desc)
+			}
+		}
+		if !strings.Contains(desc, "human") {
+			t.Fatalf("%s 的描述未点明 human 档: %q", name, desc)
+		}
+		kindDesc := fields[name]["kind"]
+		for _, want := range []string{"service", "task", "container"} {
+			if !strings.Contains(kindDesc, want) {
+				t.Fatalf("%s 的 kind 字段描述未提到 %s: %q", name, want, kindDesc)
+			}
+		}
+		stateDesc := fields[name]["desired_state"]
+		for _, want := range []string{"enabled", "disabled", "started", "stopped", "absent"} {
+			if !strings.Contains(stateDesc, want) {
+				t.Fatalf("%s 的 desired_state 字段描述未提到 %s: %q", name, want, stateDesc)
+			}
+		}
+	}
+}
