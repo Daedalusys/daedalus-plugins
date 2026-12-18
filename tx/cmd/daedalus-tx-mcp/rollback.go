@@ -139,11 +139,9 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 			})
 		}
 		// 属性在回滚前重新观测:签发/首次执行时的档位不算数。
-		// 只读观测只有 service 有:task/container 恒空观测 ⇒ 恒第三档 ⇒ 整笔拒绝。
-		obs := observation{}
-		if spec.Kind == kindService {
-			obs = observeUnit(name)
-		}
+		// 只读观测按 kind 取:service → service-observe,task → task-observe,
+		// container → container-observe;查不到 ⇒ known=false ⇒ 属性未知闸门 ⇒ 最严档。
+		obs := observeForKind(spec.Kind, name)
 		view, serr := buildPreview(spec.Kind, stepArgs.DesiredState, name, domainUser, cfg, obs)
 		if serr != nil {
 			return denyRollback(args, &rollbackRejection{

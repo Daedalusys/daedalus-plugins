@@ -1,7 +1,11 @@
 // preview.go —— tx_preview 的判定面:入参校验、作用域寻址、属性快照与 argv 组装。
 //
-// 本文件只做只读观测(service-observe)与纯判定(autonomy.Classify),不执行任何
-// 变更命令 —— 同一输入永远得到同一档位,审计里的 tier 才可复现。
+// 本文件只做只读观测(按 kind 取:service-observe / task-observe /
+// container-observe)与纯判定(autonomy.Classify),不执行任何变更命令 —— 同一输入
+// 永远得到同一档位,审计里的 tier 才可复现。
+//
+// known=true 只解除「属性未知闸门」,实际档位由 autonomy 配置决定(镜像不带
+// agent-autonomy.toml ⇒ 出厂预设);观测取不到 ⇒ known=false ⇒ 恒最严档。
 package main
 
 import (
@@ -225,6 +229,71 @@ func observeUnit(unit string) observation {
 		return observation{}
 	}
 	return observation{enabled: *wire.Enabled, running: *wire.Running, known: true}
+}
+
+// observeForKind 按 kind 取只读观测。service 走 service-observe,task 走
+// task-observe,container 走 container-observe。观测不到一律 known=false ——
+// 「查不到」必须走到档位闸门(最严档),不能乐观假设。
+func observeForKind(kind, name string) observation {
+	switch kind {
+	case kindService:
+		return observeUnit(name)
+	case kindTask:
+		return observeTask(name)
+	case kindContainer:
+		return observeContainer(name)
+	default:
+		return observation{}
+	}
+}
+
+// observeTask 调 daedalus-tx task-observe。timer 没有 running 维度 ⇒ running 恒 false;
+// autonomy 的降档条件(canDowngrade)只对 action=start 生效,task 的动作是
+// enable/disable,不受影响。
+func observeTask(timer string) observation {
+	stdout, stderrText, rc, err := runTx("task-observe", "--name", timer)
+	if err != nil || rc != 0 {
+		reportObserveFailure(timer, "%s: task-observe %s 失败(按查不到处理): rc=%d err=%v stderr=%s\n",
+			serverName, timer, rc, err, strings.TrimSpace(stderrText))
+		return observation{}
+	}
+	var wire struct {
+		Enabled *bool `json:"enabled"`
+		Known   *bool `json:"known"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &wire); err != nil {
+		reportObserveFailure(timer, "%s: task-observe 输出无法解析(按查不到处理): %v\n", serverName, err)
+		return observation{}
+	}
+	if wire.Known == nil || !*wire.Known || wire.Enabled == nil {
+		return observation{}
+	}
+	return observation{enabled: *wire.Enabled, running: false, known: true}
+}
+
+// observeContainer 调 daedalus-tx container-observe。容器语境下 Attributes.Enabled
+// 的对应物是「容器已就位(= exists)」:容器存在才能被 start,已存在且未运行正是
+// canDowngrade 认的「已在目标态前一步」。
+func observeContainer(name string) observation {
+	stdout, stderrText, rc, err := runTx("container-observe", "--name", name)
+	if err != nil || rc != 0 {
+		reportObserveFailure(name, "%s: container-observe %s 失败(按查不到处理): rc=%d err=%v stderr=%s\n",
+			serverName, name, rc, err, strings.TrimSpace(stderrText))
+		return observation{}
+	}
+	var wire struct {
+		Exists       *bool `json:"exists"`
+		StateRunning *bool `json:"state_running"`
+		Known        *bool `json:"known"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &wire); err != nil {
+		reportObserveFailure(name, "%s: container-observe 输出无法解析(按查不到处理): %v\n", serverName, err)
+		return observation{}
+	}
+	if wire.Known == nil || !*wire.Known || wire.Exists == nil || wire.StateRunning == nil {
+		return observation{}
+	}
+	return observation{enabled: *wire.Exists, running: *wire.StateRunning, known: true}
 }
 
 // observeFailureSeen 记住已经告警过的单元:tx_preview 是高频只读调用,同一个

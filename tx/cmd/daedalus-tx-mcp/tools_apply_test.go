@@ -956,7 +956,7 @@ func TestTxApplyRejectsSymlinkedApprovalRecord(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 工具描述是人读的那一面:必须点明三种 kind 的形状与"task/container 恒需人批准",
+// 工具描述是人读的那一面:必须点明三种 kind 的形状与"查不到 ⇒ human 档",
 // 否则客户端只会照着 service 的形状去猜另外两种 kind。
 func TestToolDescriptionsCoverTaskAndContainer(t *testing.T) {
 	session, closeSession := connectTestSession(t, defaultConfig())

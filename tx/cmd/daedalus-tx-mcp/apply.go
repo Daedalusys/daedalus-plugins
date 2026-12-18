@@ -103,11 +103,9 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	}
 
 	// 属性在每次 apply 时重新观测:签发时的判定结果不算数。
-	// 只读观测只有 service 有:task/container 恒传空观测(恒第三档)。
-	obs := observation{}
-	if in.Kind == kindService {
-		obs = observeUnit(unit)
-	}
+	// 只读观测按 kind 取:service → service-observe,task → task-observe,
+	// container → container-observe;查不到 ⇒ known=false ⇒ 属性未知闸门 ⇒ 最严档。
+	obs := observeForKind(in.Kind, unit)
 	view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 	if serr != nil {
 		rej := &applyRejection{Error: serr.Error, Reason: serr.Detail}

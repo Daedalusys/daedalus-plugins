@@ -50,7 +50,7 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		Description: "只读预览一次受控变更:判定档位(auto/confirm/human)、命中的规则来源、" +
 			"所需作用域、将执行的 argv 与机器自动查的属性快照。零副作用(只读观测,不建事务、不落盘)。\n\n" +
 			"支持三种 kind:service(systemd 单元)、task(systemd user 域 timer)、container(rootless podman 容器)。\n" +
-			"task 与 container 没有只读观测 ⇒ 属性未知 ⇒ 恒落 human 档(每次都需人批准);\n" +
+			"task 与 container 各有自己的只读观测(task-observe / container-observe):查不到 ⇒ 属性未知 ⇒ 落 human 档;\n" +
 			"task.absent 与 container.present 不在 MCP 面(复合路径/空动词没有可如实描述的 argv)。\n\n" +
 			"参数:\n    kind: 对象类型,service|task|container。\n" +
 			"    name: service 必须以 .service 结尾;task 必须以 .timer 结尾;container 是容器名(都不做隐式补后缀)。\n" +
@@ -78,12 +78,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		// v1 只寻址 systemd 用户域:service.set 适配器 argv 恒 --user,
 		// service-observe 也只看用户域;system 域无从观测,自然落第三档。
 		//
-		// 只读观测只有 service 有:task/container 没有观测命令,恒传空观测,
-		// 让判定落到属性未知闸门(恒第三档)。
-		obs := observation{}
-		if in.Kind == kindService {
-			obs = observeUnit(unit)
-		}
+		// 只读观测按 kind 取:service → service-observe,task → task-observe,
+		// container → container-observe;查不到 ⇒ known=false ⇒ 属性未知闸门 ⇒ 最严档。
+		obs := observeForKind(in.Kind, unit)
 		view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 		if serr != nil {
 			return errorResult(serr), nil, nil
@@ -107,8 +104,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 			"再用会返回 approval_consumed。批准记录里带着请求者,只对申请这条待办的那位执行者\n" +
 			"生效;别人拿着它不是批给你的(approval_for_other_user)。\n\n" +
 			"支持三种 kind:service(systemd 单元)、task(systemd user 域 timer)、container(rootless podman 容器)。\n" +
-			"task 与 container 没有只读观测 ⇒ 属性未知 ⇒ 恒落 human 档(每次需人批准),且其回滚只能由人执行 " +
-			"`daedalus-tx rollback`(MCP 的 tx_rollback 会整笔拒绝)。\n" +
+			"task 与 container 各有自己的只读观测(task-observe / container-observe):查不到 ⇒ 属性未知 ⇒ 落 human 档(每次需人批准);\n" +
+			"其回滚同样走档位判定:落 human 档时 MCP 的 tx_rollback 整笔拒绝,须由人执行 " +
+			"`daedalus-tx rollback`。\n" +
 			"task.absent 与 container.present 不在 MCP 面。\n\n" +
 			"参数:\n    kind: 对象类型,service|task|container。\n" +
 			"    name: service 必须以 .service 结尾;task 必须以 .timer 结尾;container 是容器名(都不做隐式补后缀)。\n" +
