@@ -436,7 +436,7 @@ func TestPreparePreviewAcceptsTaskAndContainer(t *testing.T) {
 	}
 }
 
-// task 没有只读观测 ⇒ Known=false ⇒ 命中属性未知闸门 ⇒ 恒第三档(human)。
+// 属性未知(Known=false)时命中属性未知闸门 ⇒ 恒第三档(human)。
 func TestBuildPreviewTaskIsHumanTier(t *testing.T) {
 	v, serr := buildPreview(kindTask, "enabled", "backup.timer", domainUser, defaultConfig(), observation{})
 	if serr != nil {

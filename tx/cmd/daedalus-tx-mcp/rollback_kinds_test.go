@@ -2,8 +2,8 @@ package main
 
 // rollback_kinds_test.go —— 回滚面按适配器反查 kind。
 //
-// 回滚不是免票通道:task/container 因为没有只读观测(恒第三档),被 MCP 回滚时
-// 必须整笔拒绝,且一次都不调用 CLI 的 rollback 子命令 —— 失败发生在副作用之前。
+// 回滚不是免票通道:task/container 的观测取不到(属性未知)⇒ 恒第三档 ⇒ 被 MCP
+// 回滚时必须整笔拒绝,且一次都不调用 CLI 的 rollback 子命令 —— 失败发生在副作用之前。
 
 import (
 	"testing"
@@ -11,7 +11,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// task.set 的事务:回滚时重新判定恒第三档 ⇒ 整笔拒绝,CLI 的 rollback 不被调用。
+// task.set 的事务:回滚时重新判定恒第三档(观测取不到 ⇒ 属性未知)⇒ 整笔拒绝,
+// CLI 的 rollback 不被调用。
 func TestRollbackTaskDeniedAsHumanTier(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
