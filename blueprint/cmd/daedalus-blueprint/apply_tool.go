@@ -1,24 +1,28 @@
 package main
 
-// apply_tool.go —— blueprint_apply 工具。
+// apply_tool.go — the blueprint_apply tool.
 //
-// 流程:
-//  1. plan store 按 plan_id 取 plan;不存在即拒;
-//  2. plan.Name 与入参 name 一致性校验(防串用);
-//  3. confirm_token 校验(VerifyConfirmToken,成功即消费,单次有效);
-//  4. 目标路径再次校验 ∈ outputDirs(纵深防御,防 plan store 被篡改);
-//  5. 读旧文件快照 → 写入渲染结果(0o644);
-//  6. post_check:把 cb.postCheckCmd 脚本写临时文件 → sh <tmp> argv 直发,
-//     30s 超时;stdout/stderr 不进 audit(防 secret 泄漏);
-//  7. reload:systemctl restart <ReloadService>,30s 超时;
-//  8. 失败逆序回滚:post_check 或 reload 失败 → 有旧文件恢复旧内容,否则删新文件;
-//  9. audit 写条目(经 recordAudit 在 handleApply 这一唯一 choke point 落链:
-//     每次调用恰一条,九道拒绝门各记 denied、执行故障记 error、完成记 success;
-//     tool="blueprint_apply", args 不含渲染内容与令牌值);
-// 10. 返回 ApplyResult(tx_id="(v1-direct)",applied_at,config_path,post_check_ok,reload_ok)。
+// Flow:
+//  1. Look up the plan by plan_id in the plan store; absent → reject.
+//  2. Check plan.Name matches the name argument (no cross-blueprint reuse).
+//  3. Verify the confirm_token (VerifyConfirmToken; a pass consumes it, single use).
+//  4. Re-check the target path ∈ outputDirs (defence in depth against a tampered plan store).
+//  5. Snapshot the old file → write the rendered result (0o644).
+//  6. post_check: parse the cb.postCheckCmd script line by line and dispatch each line
+//     as argv (no shell), 30s timeout; stdout/stderr never enter the audit chain (they
+//     may leak secrets).
+//  7. reload: systemctl restart <ReloadService>, 30s timeout.
+//  8. Roll back in reverse on failure: post_check or reload failure → restore old content
+//     when there was an old file, otherwise delete the new file.
+//  9. Audit entry (via recordAudit at the single handleApply choke point: exactly one
+//     per call — every rejection gate records denied, execution faults record error,
+//     completion records success; tool="blueprint_apply", args carry no rendered content
+//     or token value).
+// 10. Return ApplyResult(tx_id="(v1-direct)", applied_at, config_path, post_check_ok, reload_ok).
 //
-// 执行模型 v1-direct:不经 daedalus-tx 子命令链;post_check / reload 两个子进程
-// 调用统一经 a.execCmd 注入缝,测试替换为假实现避免真实系统调用。
+// The v1-direct execution model bypasses the daedalus-tx command chain; both post_check
+// and reload child processes go through the a.execCmd seam so tests substitute a fake
+// and avoid real system calls.
 
 import (
 	"context"
@@ -49,7 +53,8 @@ type applyOut struct {
 	ConfigPath  string `json:"config_path"`
 	PostCheckOK bool   `json:"post_check_ok"`
 	ReloadOK    bool   `json:"reload_ok"`
-	// RemoveToken 是后续 blueprint_remove 需出示的单次令牌;必须回传客户端,否则 remove 永不可达。
+	// RemoveToken is the single-use token blueprint_remove must present later; it has to be
+	// returned to the client, otherwise remove is unreachable forever.
 	RemoveToken string `json:"remove_token"`
 }
 
@@ -70,8 +75,9 @@ func registerApplyTool(server *mcp.Server, a *app) {
 	}, handleApply(a))
 }
 
-// handleApply 是 blueprint_apply 的 MCP 入口:业务判定与审计都在 applyOnce,
-// 这里只把结局格式化为 MCP 结果形态(UI 子命令复用 applyOnce)。
+// handleApply is the MCP entry for blueprint_apply: the decision logic and audit both
+// live in applyOnce; this only shapes the outcome into an MCP result (the UI subcommand
+// reuses applyOnce).
 func handleApply(a *app) func(context.Context, *mcp.CallToolRequest, applyIn) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in applyIn) (*mcp.CallToolResult, any, error) {
 		out, _, outcome, cause := applyOnce(ctx, a, in)
@@ -85,14 +91,16 @@ func handleApply(a *app) func(context.Context, *mcp.CallToolRequest, applyIn) (*
 	}
 }
 
-// applyOnce 是 blueprint_apply 的业务判定 + 审计 choke point 主体:把判定逻辑
-// 交给 applyImpl,自己只负责"每次调用恰记一条链"。审计写在最后一步之外——
-// 拒绝路径(plan/令牌/白名单任一关)同样是操作员需要回看的轨迹,漏记即
-// 等于给 agent 留了一条无痕试错通道。args 只带 name / plan_id / 成功或
-// 落盘后的 target,confirm_token 值与渲染内容(可能含 secret 引用)严禁进链。
+// applyOnce is the decision + audit choke point body of blueprint_apply: it hands the
+// decision to applyImpl and only guarantees "exactly one chain entry per call". The audit
+// is written beyond the final step too — rejection paths (plan/token/allowlist gates)
+// are traces the operator needs to review, and dropping them would leave the agent an
+// untraceable trial path. args carries only name / plan_id / target (on success or after
+// write); the confirm_token value and rendered content (which may hold secret references)
+// never enter the chain.
 //
-// UI 子命令与 MCP handler 共用本函数:两条入口的审计口径(每次调用恰一条、
-// 词表只有 success/denied/error)因此不会漂移。
+// The UI subcommand and the MCP handler share this function, so their audit accounting
+// (one entry per call, vocabulary limited to success/denied/error) cannot drift.
 func applyOnce(ctx context.Context, a *app, in applyIn) (applyOut, string, string, error) {
 	out, target, outcome, cause := applyImpl(ctx, a, in)
 	args := map[string]any{"name": in.Name, "plan_id": in.PlanID}
@@ -103,9 +111,10 @@ func applyOnce(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 	return out, target, outcome, cause
 }
 
-// applyImpl 判定一次 apply 的结局,返回 (结果, 已进入落盘流程的目标路径,
-// 结局 token, 失败因)。拒绝门一律 denied,写盘/post_check/reload/回滚故障为 error。
-// 只返回业务事实,不含审计与 MCP 结果形态。
+// applyImpl decides the outcome of one apply and returns (result, target path once the
+// write flow was entered, outcome token, cause). Rejection gates are always denied;
+// write/post_check/reload/rollback faults are error. Returns business facts only — no
+// audit, no MCP result shape.
 func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, string, error) {
 	plan, ok := a.plans.get(in.PlanID)
 	if !ok {
@@ -113,16 +122,16 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		return applyOut{}, "", "denied", err
 	}
 
-	// 防串用:name 必须与 plan 记录的蓝图一致。
+	// Anti-reuse: name must match the blueprint recorded in the plan.
 	if plan.Name != in.Name {
 		err := fmt.Errorf("plan %q 属于蓝图 %q,与入参 %q 不匹配", in.PlanID, plan.Name, in.Name)
 		return applyOut{}, "", "denied", err
 	}
 
-	// confirm_token 校验(成功即消费,单次有效)。先比对用户提供的 token 与
-	// plan store 中 render 生成的真实 token(VerifyConfirmToken 只校验"非空/
-	// plan_id 匹配/未消费/未过期",不持有真实 token——配对语义必须由调用方先
-	// 比对 token 串)。
+	// confirm_token check (a pass consumes it; single use). First compare the supplied
+	// token against the real token render stored: VerifyConfirmToken only checks
+	// "non-empty / plan_id matches / unused / not expired" and does not hold the real
+	// token, so the caller must match the token strings first.
 	if plan.Token.Token == "" {
 		err := fmt.Errorf("plan %q 无关联确认令牌(render 异常)", in.PlanID)
 		return applyOut{}, "", "denied", err
@@ -139,9 +148,10 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		return applyOut{}, "", "denied", err
 	}
 
-	// 目标路径白名单(纵深防御,防 plan store 被篡改)。除词法前缀外,必须
-	// 解析符号链接确认真实路径仍在白名单内——否则 outputDirs 下若有指向
-	// /etc/shadow 等敏感文件的 symlink,词法校验通过但写入实际落到白名单外。
+	// Target path allowlist (defence in depth against a tampered plan store). Beyond the
+	// lexical prefix, symlinks must be resolved to confirm the real path is still inside
+	// the allowlist — otherwise a symlink under outputDirs pointing at a sensitive file
+	// like /etc/shadow passes the lexical check while the write lands outside.
 	if !validateOutputPath(a.outputDirs, plan.Target) {
 		err := fmt.Errorf("目标路径 %q 越出允许目录白名单", plan.Target)
 		return applyOut{}, "", "denied", err
@@ -169,9 +179,9 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		return applyOut{}, plan.Target, "error", fmt.Errorf("写入配置失败: %v", err)
 	}
 
-	// rollback 闭包:失败时恢复旧快照或删除新文件。回滚本身的错误不能被
-	// `_ =` 吞掉——回滚失败必须回传给调用方,否则"配置已破坏但回滚也失败"
-	// 的灾难状态会静默通过。
+	// rollback closure: on failure restore the old snapshot or delete the new file. A
+	// rollback error must not be swallowed with `_ =` — it has to reach the caller, or the
+	// "config already broken and rollback failed too" disaster would pass silently.
 	var rollbackErr error
 	rollback := func() {
 		if hadOld {
@@ -185,8 +195,8 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		}
 	}
 
-	// post_check(脚本非空才执行)。params 经 plan.Params 传入,行内 {param}
-	// 占位符渲染;argv 直发(无 shell 求值)。
+	// post_check (only when the script is non-empty). params comes from plan.Params;
+	// inline {param} placeholders are rendered and argv is dispatched directly (no shell).
 	if cb.postCheckCmd != "" {
 		if err := runPostCheck(ctx, a, cb.postCheckCmd, plan.Params); err != nil {
 			rollback()
@@ -207,9 +217,9 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		return applyOut{}, plan.Target, "error", fmt.Errorf("reload 失败(已回滚): %v", err)
 	}
 
-	// 成功:为该 plan 生成 remove 确认令牌并回写 plan store(apply 是 remove
-	// 令牌的唯一生产点;remove 校验时比对 store 中的 RemoveToken),并同步
-	// 置位 Applied 标志供 handleRemove 判断"已应用"。
+	// Success: generate the remove confirmation token for this plan and write it back to
+	// the plan store (apply is the only producer of remove tokens; remove compares for the
+	// stored RemoveToken), and set the Applied flag that handleRemove reads as "applied".
 	plan.RemoveToken = confirmation.GenerateConfirmToken("remove:" + in.Name)
 	plan.Applied = true
 	a.plans.put(in.PlanID, plan)
@@ -222,29 +232,34 @@ func applyImpl(ctx context.Context, a *app, in applyIn) (applyOut, string, strin
 		ReloadOK:    true,
 		RemoveToken: plan.RemoveToken.Token,
 	}
-	// applyOut 全为标量字段,序列化事实不可失败;保留探测只为让审计结局在
-	// 理论故障下仍是 error。
+	// applyOut is all scalar fields, so serialization cannot really fail; the probe is
+	// kept only so a theoretical fault still audits as error.
 	if _, err := json.Marshal(out); err != nil {
 		return applyOut{}, plan.Target, "error", err
 	}
 	return out, plan.Target, "success", nil
 }
 
-// runPostCheck 执行蓝图 post_check 命令序列。
+// runPostCheck executes a blueprint post_check command sequence.
 //
-// post_check 不经任何 shell 解释器:静态扫描无法穷尽 shell 语义,`evil=$(whoami);
-// $evil` 与 `sudo whoami` 等变量间接/提权路径仍可绕过。改为**逐行 argv 直发**:
+// post_check never goes through a shell interpreter: static scanning cannot exhaust shell
+// semantics, and `evil=$(whoami); $evil` or `sudo whoami` still get through. Instead it
+// dispatches **argv directly per line**:
 //
-//   - 每行 = 一条命令,首个 token 为命令名,必须 ∈ PostCheckAllowCommands,
-//     白名单外即整体拒绝;
-//   - 每行经 quoteSplit 引号感知分词,**先分词、后逐 token 渲染 `{param}` 占位符**,
-//     再整行 argv 直发(execCmd)。顺序至关重要:若先替换后分词,含空格的参数值
-//     (如 domain = "a b")会被切成多个 argv token,等效于参数注入;逐 token 替换
-//     保证一个值永远只落在它所属的那一个 token 内。变量展开/命令替换/管道/
-//     重定向/sudo 提权仍然全部不可能发生;
-//   - 白名单校验在**替换后**的 argv[0] 上进行(防参数值把命令名本身改掉);
-//   - `#` 注释行与空行跳过;任一命令非零退出即整体失败;
-//   - 副作用:能力从"任意 shell"收敛为"白名单命令序列"——安全边界要求的取舍。
+//   - each line is one command; the first token is the command name and must be in
+//     PostCheckAllowCommands, anything else rejects the whole script;
+//   - quoteSplit does quote-aware tokenization, then **tokenize first and render `{param}`
+//     placeholders per token after**, then dispatch the whole argv (execCmd). The order
+//     matters: if substitution came before tokenization, a value with spaces (e.g.
+//     domain = "a b") would split into several argv tokens, equivalent to parameter
+//     injection; per-token substitution keeps a value inside its own single token.
+//     Variable expansion, command substitution, pipes, redirects and sudo escalation all
+//     remain impossible;
+//   - the allowlist check runs on the **post-substitution** argv[0] (so a parameter value
+//     cannot change the command name itself);
+//   - `#` comment lines and blank lines are skipped; any non-zero exit fails the whole run;
+//   - trade-off: the capability narrows from "arbitrary shell" to "allowlisted command
+//     sequence", which the security boundary requires.
 func runPostCheck(ctx context.Context, a *app, script string, params map[string]any) error {
 	for _, line := range strings.Split(script, "\n") {
 		line = strings.TrimSpace(line)
@@ -275,9 +290,10 @@ func runPostCheck(ctx context.Context, a *app, script string, params map[string]
 	return nil
 }
 
-// renderPostCheckToken 把单个 argv token 内的 `{param}` 占位符替换为 params
-// 值(与 output_path_template 同约定);缺失参数不替换(保留字面量,避免命令
-// 语义被静默改变)。替换发生在分词之后,值中的空格不会诞生新 token。
+// renderPostCheckToken substitutes the `{param}` placeholders inside one argv token with
+// params values (same convention as output_path_template); an absent param is left as a
+// literal so command semantics cannot change silently. Substitution happens after
+// tokenization, so spaces in a value never create new tokens.
 func renderPostCheckToken(tok string, params map[string]any) string {
 	for k, v := range params {
 		s, ok := v.(string)
@@ -289,12 +305,13 @@ func renderPostCheckToken(tok string, params map[string]any) string {
 	return tok
 }
 
-// quoteSplit 做引号感知的 argv 分词(不经 shell):按空白切分为 argv 元素,
-// 双引号 `"..."` / 单引号内的内容整体作为一个元素,不做任何转义或展开。
+// quoteSplit does quote-aware argv tokenization (no shell): splits on whitespace, and a
+// double-quoted `"..."` or single-quoted run becomes one element with no escaping or
+// expansion.
 func quoteSplit(line string) ([]string, error) {
 	var argv []string
 	var cur []rune
-	inQuote := rune(0) // 0=无引号;'"'=双引号;'\''=单引号
+	inQuote := rune(0) // 0 = no quote; '"' = double; '\'' = single
 	flush := func() {
 		if len(cur) > 0 {
 			argv = append(argv, string(cur))
@@ -324,9 +341,9 @@ func quoteSplit(line string) ([]string, error) {
 	return argv, nil
 }
 
-// runReload 经 systemctl restart 重载服务(30s 超时),走 a.execCmd 注入缝。
-// reload 服务名必须 ∈ policy 的 ReloadServices 白名单(app.reloadSvcs),拒绝
-// 任意服务名(防 agent 经蓝图 reload 任意 systemd 单元)。
+// runReload reloads a service via systemctl restart (30s timeout) through the a.execCmd
+// seam. The reload service name must be in policy's ReloadServices allowlist
+// (app.reloadSvcs) so the agent cannot reload arbitrary systemd units through a blueprint.
 func runReload(ctx context.Context, a *app, svc string) error {
 	if !containsStr(a.reloadSvcs, svc) {
 		return fmt.Errorf("reload 服务 %q 不在白名单", svc)
@@ -348,17 +365,20 @@ func containsStr(ss []string, s string) bool {
 	return false
 }
 
-// validateOutputPathResolved 是符号链接逃逸门,同时把关目录与目标文件本身:
+// validateOutputPathResolved is the symlink-escape gate, covering both the directory and
+// the target file itself:
 //
-// validateOutputPath 只做词法前缀校验——若 outputDirs 下存在指向白名单外
-// (如 /etc/shadow 所在目录)的符号链接,词法通过但真实写入落到白名单外。
-// 本函数把目标文件的**父目录**解析为真实路径(EvalSymlinks),再校验解析
-// 结果是否仍落在某个 outputDir 的解析路径前缀内;不通过即拒绝。
+// validateOutputPath only does a lexical prefix check — a symlink under outputDirs that
+// points outside the allowlist (e.g. at the directory holding /etc/shadow) passes
+// lexically while the real write lands outside. This function resolves the target's
+// **parent directory** to its real path (EvalSymlinks) and checks the result still sits
+// under some resolved outputDir prefix; otherwise it rejects.
 //
-// 目标文件本身可能尚未存在(apply 前),故解析父目录而非文件本身;但**已
-// 存在**时必须 Lstat 检查其本身:父目录干净不代表文件不是指向白名单外
-// 的符号链接——os.WriteFile 会跟随符号链接写入,删除时 os.Remove 也只会
-// 摘除链接而留下真实目标。故符号链接目标一律拒绝跟随。
+// The target file itself may not exist yet (before apply), so the parent is resolved;
+// but when it **does** exist it must be Lstat-checked: a clean parent does not prove the
+// file is not a symlink out of the allowlist — os.WriteFile follows symlinks on write,
+// and os.Remove only unlinks the link and leaves the real target. So symlink targets
+// are never followed.
 func validateOutputPathResolved(outputDirs []string, target string) error {
 	if fi, err := os.Lstat(target); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
@@ -374,7 +394,7 @@ func validateOutputPathResolved(outputDirs []string, target string) error {
 	for _, dir := range outputDirs {
 		realDir, err := filepath.EvalSymlinks(dir)
 		if err != nil {
-			continue // 该白名单目录本身可能尚不存在,跳过
+			continue // this allowlisted dir may not exist yet; skip it
 		}
 		if realParent == realDir || strings.HasPrefix(realParent, realDir+"/") {
 			return nil

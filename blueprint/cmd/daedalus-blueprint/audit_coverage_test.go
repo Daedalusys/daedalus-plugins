@@ -1,15 +1,17 @@
 package main
 
-// audit_coverage_test.go —— blueprint 六工具的审计覆盖守门。
+// audit_coverage_test.go — the audit-coverage gate for blueprint's six tools.
 //
-// 两条不变式:
-//  1. 每次工具调用恰落一条哈希链条目(拒绝路径也不例外)——漏记拒绝即给
-//     agent 留下一条"试探白名单/令牌而无痕"的通道;
-//  2. 结局 token 只用全仓词表 success / denied / error(apply/remove 曾用
-//     legacy "ok",消费方 copilot 的 AuditOutcome 联合类型里根本没有它)。
+// Two invariants:
+//  1. Every tool call lands exactly one hash-chain entry (rejection paths included) —
+//     a missing rejection entry leaves the agent an untraceable path to probe the
+//     allowlist/tokens;
+//  2. Outcome tokens use only the repo-wide vocabulary success / denied / error
+//     (apply/remove once emitted a legacy "ok" that the consumer copilot's AuditOutcome
+//     union never had).
 //
-// 守门测试还拿 tools/list 的实际注册表比对覆盖表:新增工具却忘了在
-// choke point 落审计,这里直接红。
+// The gate also checks the coverage table against tools/list's real registry: adding a
+// tool and forgetting the audit at its choke point turns this test red.
 
 import (
 	"context"
@@ -31,8 +33,8 @@ type auditEntry struct {
 	Outcome  string         `json:"outcome"`
 }
 
-// mustSingleEntry 断言 logPath 里恰有一条属于 wantTool/wantOutcome 的条目,
-// 并以 audit.Verify 证链完好;返回该条目的 args 供调用方再查内容。
+// mustSingleEntry asserts logPath holds exactly one entry for wantTool/wantOutcome and
+// verifies the chain with audit.Verify; returns that entry's args for the caller to inspect.
 func mustSingleEntry(t *testing.T, logPath, wantTool, wantOutcome string) auditEntry {
 	t.Helper()
 	raw, err := os.ReadFile(logPath)
@@ -56,7 +58,8 @@ func mustSingleEntry(t *testing.T, logPath, wantTool, wantOutcome string) auditE
 	return e
 }
 
-// newAuditLog 把本轮审计链指向测试独占文件(t.Setenv 退出即复原,精确计数不受污染)。
+// newAuditLog points this round's audit chain at a test-private file (t.Setenv restores it
+// on exit, so exact counts stay unpolluted).
 func newAuditLog(t *testing.T) string {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -64,8 +67,9 @@ func newAuditLog(t *testing.T) string {
 	return logPath
 }
 
-// applyAuditCase 走一次 blueprint_apply 并断言审计结局;prep 负责播种 plan 与
-// 入参(默认给一份可成功的),execFail 用于让 post_check / reload 假失败。
+// applyAuditCase runs one blueprint_apply and asserts the audit outcome; prep seeds the
+// plan and input (defaulting to a succeeding one), while execFail makes post_check /
+// reload fail artificially.
 func applyAuditCase(t *testing.T, wantOutcome string, prep func(t *testing.T, a *app) map[string]any,
 	execFail func(name string, args []string) error) auditEntry {
 	t.Helper()
@@ -95,7 +99,7 @@ func applyAuditCase(t *testing.T, wantOutcome string, prep func(t *testing.T, a 
 	return mustSingleEntry(t, logPath, "blueprint_apply", wantOutcome)
 }
 
-// reseedPlan 取回已播种 plan 的当前存档(测试改写 Target/Token 后再 put 回)。
+// reseedPlan fetches the current snapshot of a seeded plan (tests edit Target/Token and put it back).
 func reseedPlan(t *testing.T, a *app, planID string) renderedPlan {
 	t.Helper()
 	p, ok := a.plans.get(planID)
@@ -105,9 +109,10 @@ func reseedPlan(t *testing.T, a *app, planID string) renderedPlan {
 	return p
 }
 
-// TestAudit_ApplyEveryGateAppendsOneEntry 钉 blueprint_apply 的全部分支门:
-// 各拒绝门记 denied、写盘/post_check/reload 故障记 error、完成记 success,
-// 每条路径恰落一个结局条目(此前拒绝门一条都不写)。
+// TestAudit_ApplyEveryGateAppendsOneEntry pins every branch gate of blueprint_apply:
+// rejection gates record denied, write/post_check/reload faults record error, completion
+// records success, and each path lands exactly one outcome entry (rejection gates used to
+// write nothing at all).
 func TestAudit_ApplyEveryGateAppendsOneEntry(t *testing.T) {
 	t.Run("success 带 target", func(t *testing.T) {
 		e := applyAuditCase(t, "success", nil, nil)
@@ -163,7 +168,8 @@ func TestAudit_ApplyEveryGateAppendsOneEntry(t *testing.T) {
 		if e := mustSingleEntry(t, logPath, "blueprint_apply", "success"); e.Tool == "" {
 			t.Fatal("unreachable")
 		}
-		// 第二次调用:令牌已被首次消费 → denied,且**再次**落一条(两次调用两条)。
+		// Second call: the token was consumed by the first → denied, and it **again** lands
+		// an entry (two calls, two entries).
 		res, _ := callText(t, session, ctx, "blueprint_apply", in)
 		if !res.IsError {
 			t.Fatal("二次 apply 应被拒")
@@ -230,8 +236,9 @@ func TestAudit_ApplyEveryGateAppendsOneEntry(t *testing.T) {
 	})
 
 	t.Run("写入配置失败", func(t *testing.T) {
-		// 目标是一个已存在的空目录:符号链接门与白名单门都放行(父目录就是
-		// outputDir 本身),写盘以 EISDIR 失败 —— root 与非 root 同果。
+		// The target is an existing empty directory: the symlink gate and the allowlist
+		// gate both pass (the parent is outputDir itself) and the write fails with EISDIR —
+		// same result for root and non-root.
 		applyAuditCase(t, "error", func(t *testing.T, a *app) map[string]any {
 			planID, token := seedApplyPlan(t, a, "nginx-vhost")
 			p := reseedPlan(t, a, planID)
@@ -263,8 +270,8 @@ func TestAudit_ApplyEveryGateAppendsOneEntry(t *testing.T) {
 	})
 }
 
-// TestAudit_RemoveOutcomeUsesSharedVocabulary 钉 blueprint_remove 的结局词表:
-// 完成条目从 legacy "ok" 收敛为全仓一致的 success,拒绝记 denied。
+// TestAudit_RemoveOutcomeUsesSharedVocabulary pins blueprint_remove's outcome vocabulary:
+// the completion entry moved from legacy "ok" to repo-wide success, rejections record denied.
 func TestAudit_RemoveOutcomeUsesSharedVocabulary(t *testing.T) {
 	t.Run("被拒记 denied", func(t *testing.T) {
 		logPath := newAuditLog(t)
@@ -293,7 +300,7 @@ func TestAudit_RemoveOutcomeUsesSharedVocabulary(t *testing.T) {
 		if !ok || applied.RemoveToken.Token == "" {
 			t.Fatalf("apply 未生成 remove 令牌: %+v", applied)
 		}
-		// 两次调用两条目(apply success + remove success)。
+		// Two calls, two entries (apply success + remove success).
 		if res, text := callText(t, session, ctx, "blueprint_remove", map[string]any{
 			"name": "nginx-vhost", "plan_id": planID, "confirm_token": applied.RemoveToken.Token,
 		}); res.IsError {
@@ -323,10 +330,10 @@ func TestAudit_RemoveOutcomeUsesSharedVocabulary(t *testing.T) {
 	})
 }
 
-// TestAudit_RegisteredToolsAllCovered 结构性守门:tools/list 的每个工具都必须在
-// 覆盖表里有一条被拒用例(新增工具未接 choke point 审计 → 这里直接红)。
+// TestAudit_RegisteredToolsAllCovered structural gate: every tool in tools/list must have a
+// rejection case in the coverage table (new tool without a choke-point audit → red here).
 func TestAudit_RegisteredToolsAllCovered(t *testing.T) {
-	// tool -> 会被该工具拒绝的入参(各工具最外层校验门)。
+	// tool -> input that the tool rejects (its outermost validation gate).
 	rejections := map[string]map[string]any{
 		"blueprint_list":    {},
 		"blueprint_inspect": {"name": "no-such-blueprint"},
@@ -349,7 +356,8 @@ func TestAudit_RegisteredToolsAllCovered(t *testing.T) {
 		t.Fatalf("注册工具数 = %d,覆盖表 = %d(新增工具必须补审计用例)", len(listed.Tools), len(rejections))
 	}
 
-	// 逐工具比对:哈希链不可截断,故第 i 次调用后第 i 条必须属于第 i 个工具。
+	// Compare tool by tool: the hash chain cannot be truncated, so after call i entry i
+	// must belong to tool i.
 	seen := map[string]bool{}
 	for i, tool := range listed.Tools {
 		args, ok := rejections[tool.Name]
@@ -375,7 +383,8 @@ func TestAudit_RegisteredToolsAllCovered(t *testing.T) {
 		if e.Tool != tool.Name || e.Identity != blueprintIdentity {
 			t.Errorf("第 %d 条条目漂移: %+v(want tool=%s)", i+1, e, tool.Name)
 		}
-		// blueprint_list 无入参且无拒绝门,成功调用记 success;其余为 denied。
+		// blueprint_list has no input and no rejection gate, so a successful call records
+		// success; the rest are denied.
 		wantOutcome := "denied"
 		if tool.Name == "blueprint_list" {
 			wantOutcome = "success"

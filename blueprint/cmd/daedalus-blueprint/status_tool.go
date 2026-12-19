@@ -1,11 +1,12 @@
 package main
 
-// status_tool.go —— blueprint_status / blueprint_remove 工具。
+// status_tool.go — the blueprint_status / blueprint_remove tools.
 //
-// blueprint_status:只读查询部署状态(目标路径存在与否、内容 sha256 前 12 位、
-// 活动计划数),无副作用、无子进程调用。blueprint_remove:经确认令牌删配置 →
-// reload(经 a.execCmd 注入缝)→ 每次调用落恰一条审计(完成走 legacy ok 条目,
-// 被拒 / 失败走 recordAudit)→ 返回 {removed, config_path}。
+// blueprint_status is a read-only deployment query (target path existence, first 12 hex
+// chars of the content sha256, active plan count) with no side effects and no child
+// process. blueprint_remove deletes the config after the confirm token, reloads via the
+// a.execCmd seam, writes exactly one audit entry per call (success/denied/error all go
+// through recordAudit), and returns {removed, config_path}.
 
 import (
 	"context"
@@ -22,9 +23,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/confirmation"
 )
 
-// statusGlobPattern 把 output_path_template 的文件名部分转为匹配模式:
-// `{param}` 占位符整体替换为 `*`,其余字符保留,供 filepath.Match 近似
-// 判定"本蓝图是否已安装"(v1 无参数上下文,只能按文件名模式匹配)。
+// statusGlobPattern turns the filename part of output_path_template into a match
+// pattern: each `{param}` placeholder becomes `*` and the rest is kept, so
+// filepath.Match can approximate "is this blueprint installed" (with no parameter
+// context available, only the filename pattern can be matched).
 func statusGlobPattern(tmpl string) string {
 	base := filepath.Base(tmpl)
 	var b strings.Builder
@@ -44,8 +46,9 @@ func statusGlobPattern(tmpl string) string {
 			}
 		}
 	}
-	// 未闭合 `{` 时其内容被吞掉不产 `*`,模式只匹配字面残余——模板畸形时
-	// 宁可漏报,不误报。
+	// An unclosed `{` swallows its content without producing `*`, so the pattern only
+	// matches the literal remainder — with a malformed template we prefer a miss to a
+	// false positive.
 	return b.String()
 }
 
@@ -57,8 +60,8 @@ type statusOut struct {
 	Name        string `json:"name"`
 	TargetPath  string `json:"target_path"`
 	Installed   bool   `json:"installed"`
-	ContentHash string `json:"content_hash"` // sha256 前 12 位;未安装则空串
-	ActivePlans int    `json:"active_plans"` // plan store 中该蓝图的活动计划数
+	ContentHash string `json:"content_hash"` // first 12 chars of sha256; empty when not installed
+	ActivePlans int    `json:"active_plans"` // active plan count for this blueprint in the plan store
 }
 
 type removeIn struct {
@@ -87,9 +90,10 @@ func registerStatusTool(server *mcp.Server, a *app) {
 	}, handleStatus(a))
 }
 
-// handleStatus 是 blueprint_status 的审计入口:不存在的蓝图名属入参校验
-// 拒绝 denied,序列化故障 error,其余 success。args 只记录入参 name;
-// 目录扫描的读失败本就被静默容忍,不进链。
+// handleStatus is the audit entry for blueprint_status: an unknown blueprint name is an
+// input validation rejection (denied), a serialization fault is error, the rest success.
+// args records only the input name; read failures during the directory scan are
+// tolerated silently and never reach the chain.
 func handleStatus(a *app) func(context.Context, *mcp.CallToolRequest, statusIn) (*mcp.CallToolResult, any, error) {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, any, error) {
 		res, outcome, cause := statusResult(a, in)
@@ -105,11 +109,12 @@ func statusResult(a *app, in statusIn) (*mcp.CallToolResult, string, error) {
 		return toolError(err), "denied", err
 	}
 
-	// v1 简化:无参数时无法替换 {param},故把模板文件名中的 `{...}` 占位符
-	// 转成 `*` 通配,对 outputDirs 的文件名做近似匹配,命中即把 targetPath
-	// 修正为实际文件。**只统计与模板文件名匹配的条目**——旧实现"任一目录
-	// 任一文件"会把同目录的无关配置(其他域名的 vhost、redis.acl 等)误报
-	// 为本蓝图已安装。ReadDir 按文件名有序,取稳定首个命中。
+	// No parameter context is available to substitute {param}, so the template filename's
+	// `{...}` placeholders become `*` wildcards matched against the outputDirs filenames;
+	// a hit rewrites targetPath to the real file. **Only entries matching the template
+	// filename count** — the old "any file in any dir" check misreported unrelated configs
+	// in the same dir (other domains' vhosts, redis.acl, ...) as this blueprint installed.
+	// ReadDir is ordered by filename, so the first hit is stable.
 	pattern := statusGlobPattern(cb.Blueprint.OutputPathTmpl)
 	targetPath := cb.Blueprint.OutputPathTmpl
 	installed := false
@@ -173,10 +178,11 @@ func registerRemoveTool(server *mcp.Server, a *app) {
 	}, handleRemove(a))
 }
 
-// handleRemove 是移除工具入口的审计 choke point:每次调用恰记一条。
-// 结局由 removeResult 判定,success/denied/error 统一经 recordAudit 落链
-// (不再另发 legacy "ok" 条目,全仓 outcome 词表只有这三个)。
-// args 只记录 name / plan_id / 已删配置路径,confirm_token 值严禁进链。
+// handleRemove is the audit choke point for the remove tool: exactly one entry per call.
+// removeResult decides the outcome, and success/denied/error all land via recordAudit
+// (no separate legacy "ok" entry; the whole repo's outcome vocabulary is these three).
+// args records only name / plan_id / the deleted config path; the confirm_token value
+// never enters the chain.
 func handleRemove(a *app) func(context.Context, *mcp.CallToolRequest, removeIn) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in removeIn) (*mcp.CallToolResult, any, error) {
 		res, configPath, outcome, cause := removeResult(ctx, a, in)
@@ -189,11 +195,11 @@ func handleRemove(a *app) func(context.Context, *mcp.CallToolRequest, removeIn) 
 	}
 }
 
-// removeResult 判定移除调用的结局:plan / 令牌各校验门拒绝返回 denied,
-// 删文件或 reload 执行失败返回 error,完成路径返回 success。
+// removeResult decides the outcome of a remove call: plan / token gate rejections return
+// denied, delete or reload execution faults return error, the completion path returns success.
 func removeResult(ctx context.Context, a *app, in removeIn) (*mcp.CallToolResult, string, string, error) {
-	// configPath 只在 plan 已知(各拒绝门之后)时进审计,避免被拒调用登记
-	// 一个从未存在过的路径。
+	// configPath enters the audit only once the plan is known (after the rejection gates),
+	// so a rejected call never records a path that never existed.
 	configPath := ""
 	cb, ok := a.reg.get(in.Name)
 	if !ok {
@@ -201,9 +207,10 @@ func removeResult(ctx context.Context, a *app, in removeIn) (*mcp.CallToolResult
 		return toolError(err), "", "denied", err
 	}
 
-	// remove 必须关联一个**已成功 apply** 的 plan,且 confirm_token 必须与
-	// apply 时生成并存入 plan store 的 RemoveToken **逐字比对**(任意非空串不再
-	// 通过);令牌经 VerifyConfirmToken 消费(单次有效,防重放)。
+	// remove must reference a **successfully applied** plan, and confirm_token must match
+	// the RemoveToken generated at apply time and stored in the plan store **verbatim**
+	// (any non-empty string no longer passes); the token is consumed by
+	// VerifyConfirmToken (single use, replay protection).
 	if in.PlanID == "" {
 		err := fmt.Errorf("remove 必须提供 plan_id(先前 blueprint_apply 的 plan)")
 		return toolError(err), "", "denied", err
@@ -218,13 +225,13 @@ func removeResult(ctx context.Context, a *app, in removeIn) (*mcp.CallToolResult
 		return toolError(err), "", "denied", err
 	}
 	configPath = plan.Target
-	// 校验该 plan 已成功 apply(Applied 标志,由 apply 成功时置位);不用
-	// VerifyConfirmToken 做探测——那会误消费尚未使用的 apply 令牌。
+	// Check the plan was applied successfully (the Applied flag set on apply success);
+	// do not probe with VerifyConfirmToken — that would consume an unused apply token.
 	if !plan.Applied {
 		err := fmt.Errorf("plan %q 尚未应用(需先 blueprint_apply)", in.PlanID)
 		return toolError(err), "", "denied", err
 	}
-	// RemoveToken 必须存在(apply 成功时生成)。
+	// RemoveToken must exist (generated on apply success).
 	if plan.RemoveToken.Token == "" {
 		err := fmt.Errorf("plan %q 无 remove 令牌(apply 未完成或 plan 过期)", in.PlanID)
 		return toolError(err), "", "denied", err
@@ -241,10 +248,11 @@ func removeResult(ctx context.Context, a *app, in removeIn) (*mcp.CallToolResult
 		return toolError(err), "", "denied", err
 	}
 
-	// 仅删除 plan.Target。删除与写入同险:词法前缀门之外必须走同一
-	// validateOutputPathResolved(父目录解析 + 目标本身符号链接检查)——
-	// 否则符号链接目标只会被摘链接,真实文件留在白名单外原样存活,
-	// 而审计却记着"已移除"。
+	// Only delete plan.Target. Deleting carries the same risk as writing: beyond the
+	// lexical prefix gate it must go through the same validateOutputPathResolved (parent
+	// resolution + symlink check on the target itself) — otherwise a symlink target would
+	// only lose the link while the real file outside the allowlist survives, and the audit
+	// would record "removed".
 	if validateOutputPath(a.outputDirs, plan.Target) && validateOutputPathResolved(a.outputDirs, plan.Target) == nil {
 		if err := os.Remove(plan.Target); err == nil {
 			if err := runReload(ctx, a, cb.Blueprint.ReloadService); err != nil {

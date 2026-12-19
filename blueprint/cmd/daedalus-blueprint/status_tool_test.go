@@ -1,16 +1,16 @@
 package main
 
-// status_tool_test.go —— blueprint_status / blueprint_remove 的内存内 MCP 测试。
+// status_tool_test.go — in-memory MCP tests for blueprint_status / blueprint_remove.
 //
-// 复用 list_tools_test.go 的 newTestApp/connectServer/callText 形态。
-// status 只读(无 execCmd 依赖);remove 走 VerifyConfirmToken + 删文件 +
-// reload(a.execCmd 注入缝)。
+// Reuses the newTestApp/connectServer/callText shape from list_tools_test.go.
+// status is read-only (no execCmd dependency); remove goes through VerifyConfirmToken +
+// file delete + reload (the a.execCmd seam).
 //
-// 覆盖:
-//   - status:happy(未知 name 报错 / 有文件 installed=true)/ glob 模式
-//     转换 / 目录中只有其他蓝图的配置时不得误报已安装;
-//   - remove:happy(先 seed + 删文件 + reload)/
-//     token 校验失败 / 目标文件不存在 / 目标为符号链接(拒绝且不摘链)。
+// Coverage:
+//   - status: happy (unknown name errors / file present installed=true) / glob pattern
+//     conversion / must not misreport installed when the dir holds only other blueprints' configs;
+//   - remove: happy (seed + delete + reload) /
+//     token validation failure / target file absent / target is a symlink (rejected, link left intact).
 
 import (
 	"context"
@@ -23,7 +23,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/confirmation"
 )
 
-// TestStatusTool_UnknownName 未知蓝图报错。
+// TestStatusTool_UnknownName: an unknown blueprint errors.
 func TestStatusTool_UnknownName(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -34,7 +34,7 @@ func TestStatusTool_UnknownName(t *testing.T) {
 	}
 }
 
-// TestStatusTool_Happy 已知蓝图返回状态结构(未安装场景)。
+// TestStatusTool_Happy: a known blueprint returns the status struct (not-installed case).
 func TestStatusTool_Happy(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -55,7 +55,8 @@ func TestStatusTool_Happy(t *testing.T) {
 	}
 }
 
-// TestStatusTool_Installed 目标目录存在文件时 installed=true 且 content_hash 非空。
+// TestStatusTool_Installed: when the target dir has a matching file, installed=true and
+// content_hash is non-empty.
 func TestStatusTool_Installed(t *testing.T) {
 	a := newTestApp(t)
 	dir := a.outputDirs[0]
@@ -83,10 +84,10 @@ func TestStatusTool_Installed(t *testing.T) {
 	}
 }
 
-// seedAppliedPlan 构造一个"已 apply"的 plan:seed 进 store + 消费其 token
-// (模拟 blueprint_apply 成功后 token 已消费)+ 置位 Applied(remove 以
-// Applied 标志判断"已应用")+ 写目标文件到临时目录。
-// 返回 plan_id 与 remove 命名空间的 token。
+// seedAppliedPlan builds an "already applied" plan: seeds the store, consumes its token
+// (as blueprint_apply does after success), sets Applied (remove reads that flag for
+// "applied") and writes the target file into a temp dir.
+// Returns plan_id and the remove-namespace token.
 func seedAppliedPlan(t *testing.T, a *app, name string) (planID, removeToken string) {
 	t.Helper()
 	planID = newPlanID()
@@ -114,7 +115,7 @@ func seedAppliedPlan(t *testing.T, a *app, name string) (planID, removeToken str
 	return planID, removeTok.Token
 }
 
-// TestRemoveTool_Happy 已 apply 的 plan → remove:删文件 + reload(假 execCmd 成功)。
+// TestRemoveTool_Happy: an applied plan → remove deletes the file + reloads (fake execCmd succeeds).
 func TestRemoveTool_Happy(t *testing.T) {
 	a := newTestApp(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -139,7 +140,7 @@ func TestRemoveTool_Happy(t *testing.T) {
 	}
 }
 
-// TestRemoveTool_EmptyToken remove 的 confirm_token 为空 → 被拒。
+// TestRemoveTool_EmptyToken: remove's confirm_token is empty → rejected.
 func TestRemoveTool_EmptyToken(t *testing.T) {
 	a := newTestApp(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -154,9 +155,9 @@ func TestRemoveTool_EmptyToken(t *testing.T) {
 	}
 }
 
-// TestRemoveTool_PlanNotApplied plan 未 apply(Applied=false)→ 被拒。
-// 回归证明:被拒的 remove 不得消费 apply 令牌——remove 被拒后,
-// 用原始 confirm_token 走 blueprint_apply 仍必须成功(令牌未被误消费)。
+// TestRemoveTool_PlanNotApplied: the plan was not applied (Applied=false) → rejected.
+// Regression proof: a rejected remove must not consume the apply token — after remove is
+// rejected, blueprint_apply with the original confirm_token must still succeed.
 func TestRemoveTool_PlanNotApplied(t *testing.T) {
 	a := newTestApp(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -189,7 +190,7 @@ func TestRemoveTool_PlanNotApplied(t *testing.T) {
 	}
 }
 
-// TestRemoveTool_NoFile plan 已 apply 但目标文件不存在 → 被拒。
+// TestRemoveTool_NoFile: the plan was applied but the target file is absent → rejected.
 func TestRemoveTool_NoFile(t *testing.T) {
 	a := newTestApp(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -215,7 +216,7 @@ func TestRemoveTool_NoFile(t *testing.T) {
 	}
 }
 
-// TestStatusGlobPattern 模板 → glob 模式转换的单元测试。
+// TestStatusGlobPattern unit-tests the template → glob pattern conversion.
 func TestStatusGlobPattern(t *testing.T) {
 	cases := []struct{ tmpl, want string }{
 		{"/etc/nginx/conf.d/{domain}.conf", "*.conf"},
@@ -223,7 +224,7 @@ func TestStatusGlobPattern(t *testing.T) {
 		{"/etc/redis/daedalus/{user}.acl", "*.acl"},
 		{"/etc/postgresql/daedalus/{user}-{db}.sql", "*-*.sql"},
 		{"/etc/fixed.conf", "fixed.conf"},
-		{"/etc/nginx/conf.d/{unclosed.conf", ""}, // 畸形模板:宁可漏报不误报
+		{"/etc/nginx/conf.d/{unclosed.conf", ""}, // malformed template: prefer a miss to a false positive
 	}
 	for _, tc := range cases {
 		if got := statusGlobPattern(tc.tmpl); got != tc.want {
@@ -232,8 +233,9 @@ func TestStatusGlobPattern(t *testing.T) {
 	}
 }
 
-// TestStatusTool_NoMisattribution 目录中只有**其他蓝图**的配置时,本蓝图
-// 不得被误报为已安装(回归:旧实现"任一文件"即判 installed=true)。
+// TestStatusTool_NoMisattribution: when the dir holds only **other blueprints'** configs,
+// this blueprint must not be misreported as installed (regression: the old "any file" check
+// set installed=true).
 func TestStatusTool_NoMisattribution(t *testing.T) {
 	a := newTestApp(t)
 	dir := a.outputDirs[0]
@@ -262,9 +264,9 @@ func TestStatusTool_NoMisattribution(t *testing.T) {
 	}
 }
 
-// TestRemoveTool_TargetSymlink plan.Target 本身是指向白名单外真实文件的
-// 符号链接 → remove 必须拒绝(os.Remove 只摘链接,真实配置仍在服务加载,
-// 而审计却会记"已移除")。
+// TestRemoveTool_TargetSymlink: plan.Target itself is a symlink to a real file outside the
+// allowlist → remove must reject (os.Remove only unlinks, the real config stays loaded by
+// the service while the audit records "removed").
 func TestRemoveTool_TargetSymlink(t *testing.T) {
 	a := newTestApp(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }

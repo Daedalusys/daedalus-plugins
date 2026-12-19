@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// diffLine 是一行差异的渲染形态。旧/新行号按 unified diff 惯例:
-// `+` 行没有旧行号,`-` 行没有新行号。
+// diffLine is the render form of one diff line. Old/new line numbers follow unified diff
+// convention: a `+` line has no old number and a `-` line has no new number.
 type diffLine struct {
 	OldNo string
 	NewNo string
@@ -15,11 +15,11 @@ type diffLine struct {
 	Class string // add / del / ctx / hunk
 }
 
-// previewDiff 把 blueprint_render 的 diff 转成可渲染的行数组。
+// previewDiff turns blueprint_render's diff into a renderable line array.
 //
-// render 在目标文件**不存在**时返回空 diff(它算不出差异);UI 的语义应把它
-// 展示为"新建文件、全部新增"——直接复用本仓既有的 lineDiff("", content),
-// 不在 UI 里另写一套"新文件 diff"。
+// When the target file **does not exist**, render returns an empty diff (it has nothing to
+// diff against); the UI must show that as "new file, everything added" — reusing the
+// existing lineDiff("", content) rather than writing a second "new file diff" in the UI.
 func previewDiff(out renderOut) (lines []diffLine, added, removed int, newFile bool) {
 	raw := out.Diff
 	if strings.TrimSpace(raw) == "" {
@@ -31,14 +31,14 @@ func previewDiff(out renderOut) (lines []diffLine, added, removed int, newFile b
 	return lines, added, removed, newFile
 }
 
-// parseUnifiedDiff 把 diff 文本解析成行数组。两种形态都支持:
+// parseUnifiedDiff parses diff text into a line array. Both shapes are supported:
 //
-//   - 本仓 lineDiff/unifiedDiff 的紧凑形态:`"+ "`/`"- "`/`"  "` 前缀,无 @@ 头;
-//   - 标准 unified diff:单字符前缀 + `@@ -a,b +c,d @@` hunk 头。
+//   - this repo's lineDiff/unifiedDiff compact shape: `"+ "`/`"- "`/`"  "` prefixes, no @@ header;
+//   - standard unified diff: single-char prefix plus `@@ -a,b +c,d @@` hunk headers.
 //
-// 判据是文本里是否出现 hunk 头(本仓产出永不出现 @@)。行号按 unified diff
-// 惯例填:+ 行无旧行号,- 行无新行号。`\ No newline at end of file` 这类标记
-// 行必须保留可读(不能吞掉)。
+// The decision rule is whether a hunk header appears (this repo's output never does). Line
+// numbers follow unified diff convention: `+` lines have no old number, `-` lines have no
+// new number. Marker lines like `\ No newline at end of file` must stay readable (not dropped).
 func parseUnifiedDiff(text string) []diffLine {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -76,8 +76,9 @@ func parseUnifiedDiff(text string) []diffLine {
 	return lines
 }
 
-// splitDiffSign 拆出符号与内容。紧凑形态的符号后跟一个分隔空格,标准形态
-// 没有;两者都靠"整篇是否标准形态"一次性判定,避免逐行歧义。
+// splitDiffSign splits the sign from the content. The compact shape has a space after the
+// sign while the standard shape does not; which one applies is decided once for the whole
+// text so lines cannot be ambiguous.
 func splitDiffSign(raw string, standard bool) (byte, string) {
 	if standard {
 		if len(raw) == 0 {
@@ -92,7 +93,7 @@ func splitDiffSign(raw string, standard bool) (byte, string) {
 	if len(raw) >= 2 {
 		switch raw[0] {
 		case '+', '-', ' ':
-			// 紧凑形态固定为 "<sign><space><content>"。
+			// The compact shape is always "<sign><space><content>".
 			if raw[1] == ' ' {
 				return raw[0], raw[2:]
 			}
@@ -108,7 +109,8 @@ func splitDiffSign(raw string, standard bool) (byte, string) {
 	return ' ', raw
 }
 
-// parseHunkHeader 解析 `@@ -a,b +c,d @@` 的行号起点;解析失败保持原计数器。
+// parseHunkHeader parses the starting line numbers from `@@ -a,b +c,d @@`; a parse
+// failure keeps the existing counters.
 func parseHunkHeader(raw string, oldNo, newNo int) (int, int) {
 	fields := strings.Fields(raw)
 	for _, f := range fields {
@@ -126,7 +128,7 @@ func parseHunkHeader(raw string, oldNo, newNo int) (int, int) {
 	return oldNo, newNo
 }
 
-// hunkStart 取 "a,b" / "a" 的起始行号。
+// hunkStart takes the starting line number from "a,b" / "a".
 func hunkStart(spec string) (int, bool) {
 	if i := strings.IndexByte(spec, ','); i >= 0 {
 		spec = spec[:i]
@@ -138,7 +140,7 @@ func hunkStart(spec string) (int, bool) {
 	return n, true
 }
 
-// diffStats 统计 diff 文本里的新增/删除行数。
+// diffStats counts added/removed lines in diff text.
 func diffStats(text string) (added, removed int) {
 	if strings.TrimSpace(text) == "" {
 		return 0, 0

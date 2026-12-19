@@ -1,10 +1,11 @@
 package main
 
-// render_tool_test.go —— blueprint_render 的内存内 MCP 往返测试。
+// render_tool_test.go — in-memory MCP round-trip tests for blueprint_render.
 //
-// happy + 6 失败分支(schema 不匹配 / 缺必填 / 渲染错误 / 明文 password /
-// 目标路径越界 / 未知蓝图),外加渲染正确性测试(nginx-vhost 输出含
-// `server_name example.com;` 且 `$host` 字面量保留——nginx $var 隐患的回归钉)。
+// Happy path + 6 failure branches (schema mismatch / missing required / render error /
+// plaintext password / target path escape / unknown blueprint), plus a render correctness
+// test (nginx-vhost output has `server_name example.com;` and keeps `$host` literal — the
+// regression pin for the nginx $var caveat).
 
 import (
 	"context"
@@ -16,8 +17,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// renderCall 调 blueprint_render 并解码 renderOut(便捷 helper)。
-// 返回 (raw结果, 原始文本, 解码后 out)。
+// renderCall calls blueprint_render and decodes renderOut (a convenience helper).
+// Returns (raw result, raw text, decoded out).
 func renderCall(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string, params map[string]any) (*mcp.CallToolResult, string, renderOut) {
 	t.Helper()
 	res, text := callText(t, session, ctx, "blueprint_render", map[string]any{"name": name, "params": params})
@@ -30,9 +31,9 @@ func renderCall(t *testing.T, session *mcp.ClientSession, ctx context.Context, n
 	return res, text, out
 }
 
-// TestRenderTool_HappyNginxVhost 渲染 nginx-vhost happy case:
-// 断言 plan_id/confirm_token 非空、目标路径正确、渲染含 server_name 与
-// $host 字面量。
+// TestRenderTool_HappyNginxVhost renders the nginx-vhost happy case: asserts
+// plan_id/confirm_token non-empty, the target path right, and the output carries
+// server_name and the $host literal.
 func TestRenderTool_HappyNginxVhost(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -51,8 +52,8 @@ func TestRenderTool_HappyNginxVhost(t *testing.T) {
 	if out.TargetPath != "/etc/nginx/conf.d/example.com.conf" {
 		t.Errorf("target = %q, want /etc/nginx/conf.d/example.com.conf", out.TargetPath)
 	}
-	// 渲染正确性:nxginx-vhost 输出含 server_name 与必经的 proxy 头、
-	// 且 nginx 内置变量 $host 原文保留(隐患回归钉)。
+	// Render correctness: nginx-vhost output has server_name and the required proxy
+	// headers, and keeps the nginx built-in $host verbatim (the caveat regression pin).
 	if !strings.Contains(out.RenderedContent, "server_name example.com;") {
 		t.Errorf("渲染输出缺 server_name 段:\n%s", out.RenderedContent)
 	}
@@ -66,13 +67,13 @@ func TestRenderTool_HappyNginxVhost(t *testing.T) {
 		t.Errorf("渲染输出必须原样保留 $proxy_add_x_forwarded_for:\n%s", out.RenderedContent)
 	}
 
-	// plan 已落入 plan store(apply/status 可取)。
+	// The plan is in the plan store (apply/status can read it).
 	if _, ok := a.plans.get(out.PlanID); !ok {
 		t.Errorf("plan_id %q 未落入 plan store", out.PlanID)
 	}
 }
 
-// TestRenderTool_MissingRequired 缺必填 domain → schema 校验失败。
+// TestRenderTool_MissingRequired: the required domain is missing → schema validation fails.
 func TestRenderTool_MissingRequired(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -83,7 +84,7 @@ func TestRenderTool_MissingRequired(t *testing.T) {
 	}
 }
 
-// TestRenderTool_SchemaMismatch domain 类型错误(数字)→ schema 校验失败。
+// TestRenderTool_SchemaMismatch: domain has the wrong type (number) → schema validation fails.
 func TestRenderTool_SchemaMismatch(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -97,7 +98,7 @@ func TestRenderTool_SchemaMismatch(t *testing.T) {
 	}
 }
 
-// TestRenderTool_UnknownBlueprint 未知蓝图 → 明确错误。
+// TestRenderTool_UnknownBlueprint: an unknown blueprint → a clear error.
 func TestRenderTool_UnknownBlueprint(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -111,7 +112,7 @@ func TestRenderTool_UnknownBlueprint(t *testing.T) {
 	}
 }
 
-// TestRenderTool_PlaintextSecret 明文 password → 拒绝(postgres-user 需 password)。
+// TestRenderTool_PlaintextSecret: a plaintext password → rejected (postgres-user needs password).
 func TestRenderTool_PlaintextSecret(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -130,8 +131,8 @@ func TestRenderTool_PlaintextSecret(t *testing.T) {
 	}
 }
 
-// TestRenderTool_SecretRefOK secret:// 引用应通过明文检测(格式校验后透传;
-// 真值解析推迟 apply,且 render 不泄漏明文)。
+// TestRenderTool_SecretRefOK: a secret:// reference passes the plaintext check (format is
+// validated then passed through; resolution is deferred to apply and render never leaks plaintext).
 func TestRenderTool_SecretRefOK(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -145,20 +146,22 @@ func TestRenderTool_SecretRefOK(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("secret:// 引用应通过明文检测: %+v", res)
 	}
-	// 渲染内容保留引用原文(不落明文),证明 $var 与 secret 引用共存安全。
+	// The rendered content keeps the reference verbatim (no plaintext), proving $var and
+	// secret references coexist safely.
 	if !strings.Contains(out.RenderedContent, "secret://kwallet/postgres/alice") {
 		t.Errorf("渲染应保留 secret:// 引用原文:\n%s", out.RenderedContent)
 	}
-	// 应含 SQL 的 dollar-quoting(DO $$ ... $$)原样保留。
+	// SQL dollar-quoting (DO $$ ... $$) must be preserved verbatim.
 	if !strings.Contains(out.RenderedContent, "DO $$") {
 		t.Errorf("渲染应保留 postgres dollar-quoting DO $$:\n%s", out.RenderedContent)
 	}
 }
 
-// TestRenderTool_OutputDirEscapes 目标路径越界(非白名单目录)→ 拒绝。
+// TestRenderTool_OutputDirEscapes: target path escapes (not in an allowlisted dir) → rejected.
 func TestRenderTool_OutputDirEscapes(t *testing.T) {
-	// 越界校验是纯函数,直接测 validateOutputPath(render 调用路径已有
-	// schema pattern 兜底穿越,真实蓝图数据无法构造含 '/' 的 name)。
+	// The escape check is a pure function, so validateOutputPath is tested directly (the
+	// render call path already has the schema pattern fallback, and real blueprint data
+	// cannot build a name containing '/').
 	if validateOutputPath([]string{"/etc/nginx/conf.d"}, "/etc/nginx/conf.d/x.conf") != true {
 		t.Fatal("合法路径应通过")
 	}
@@ -170,14 +173,15 @@ func TestRenderTool_OutputDirEscapes(t *testing.T) {
 	}
 }
 
-// templateParseStrict 用 missingkey=error 解析模板(与编译期同 Option)。
+// templateParseStrict parses a template with missingkey=error (same Option as compile time).
 func templateParseStrict(name, body string) (*template.Template, error) {
 	return template.New(name).Option("missingkey=error").Parse(body)
 }
 
-// TestRenderTool_TemplateError 渲染期错误:missingkey=error 下访问缺键报错。
+// TestRenderTool_TemplateError: a render-time error — reading a missing key under missingkey=error fails.
 func TestRenderTool_TemplateError(t *testing.T) {
-	// 用内联模板验证 missingkey=error 会把缺键渲染判为错误(与编译期一致)。
+	// An inline template verifies missingkey=error treats a missing-key render as an error
+	// (same as compile time).
 	tmpl, err := templateParseStrict("t", "{{ .missing }}")
 	if err != nil {
 		t.Fatalf("Parse 不应失败: %v", err)
@@ -188,8 +192,8 @@ func TestRenderTool_TemplateError(t *testing.T) {
 	}
 }
 
-// TestRenderTool_HappyRedis 额外 happy:redis-acl 的 range 循环渲染
-// (多值参数 + secret 引用 + redis ACL 文法)。
+// TestRenderTool_HappyRedis: an extra happy path — redis-acl's range loop rendering
+// (multi-value params + secret references + redis ACL grammar).
 func TestRenderTool_HappyRedis(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)

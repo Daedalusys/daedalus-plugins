@@ -1,4 +1,4 @@
-# post_check.sh — Nginx 反向代理蓝图应用后验证(命令序列,argv 直发)
-# 每行一条白名单命令;任一非零退出即整体失败。
+# post_check.sh — Nginx reverse-proxy blueprint post-apply check (command sequence, argv direct)
+# One allowlisted command per line; any non-zero exit fails the whole check.
 nginx -t
 systemctl is-active nginx

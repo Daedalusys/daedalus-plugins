@@ -1,7 +1,8 @@
 package main
 
-// list_tools.go —— blueprint_list / blueprint_inspect 两个只读工具:list 遍历
-// 注册表返回摘要切片;inspect 返回单个蓝图详情。都不碰 plan store、不写状态。
+// list_tools.go — the two read-only tools blueprint_list / blueprint_inspect: list
+// walks the registry and returns summary slices; inspect returns one blueprint's detail.
+// Neither touches the plan store or writes state.
 
 import (
 	"context"
@@ -29,7 +30,7 @@ type blueprintDetail struct {
 	OutputPathTemplate string   `json:"output_path_template"`
 	ReloadService      string   `json:"reload_service"`
 	RequiredTools      []string `json:"required_tools"`
-	Schema             any      `json:"schema"` // schema.json 原文(解析为 JSON 对象)
+	Schema             any      `json:"schema"` // raw schema.json, parsed as a JSON object
 	TemplatePreview    string   `json:"template_preview"`
 	PostCheckPreview   string   `json:"post_check_preview"`
 	ReadmeSummary      string   `json:"readme_summary"`
@@ -62,11 +63,12 @@ func registerInspectTool(server *mcp.Server, a *app) {
 	}, handleInspect(a))
 }
 
-// listIn 是 blueprint_list 的输入(In 类型为 map 以满足 object 约束)。
+// listIn is blueprint_list's input (a map to satisfy the object constraint).
 type listIn map[string]any
 
-// blueprintSummaries 遍历注册表生成只读摘要;MCP blueprint_list 与 ui 子命令
-// 的列表页共用同一份投影,避免两条入口各自维护字段映射。
+// blueprintSummaries walks the registry to build the read-only summaries; the MCP
+// blueprint_list and the ui subcommand's list page share one projection so the two
+// entry points do not each maintain their own field mapping.
 func blueprintSummaries(a *app) []blueprintSummary {
 	summaries := make([]blueprintSummary, 0, len(a.reg.orderedIDs()))
 	for _, id := range a.reg.orderedIDs() {
@@ -83,8 +85,9 @@ func blueprintSummaries(a *app) []blueprintSummary {
 	return summaries
 }
 
-// handleList 是 blueprint_list 的审计入口:纯只读遍历注册表,正常恒
-// success;序列化故障(理论面)记 error。args 为空对象,尽力而为。
+// handleList is the audit entry for blueprint_list: a pure read-only registry walk,
+// always success in practice; a serialization fault (theoretical) records error.
+// args is an empty object (best-effort).
 func handleList(a *app) func(context.Context, *mcp.CallToolRequest, listIn) (*mcp.CallToolResult, any, error) {
 	return func(_ context.Context, _ *mcp.CallToolRequest, _ listIn) (*mcp.CallToolResult, any, error) {
 		summaries := blueprintSummaries(a)
@@ -102,8 +105,9 @@ type inspectIn struct {
 	Name string `json:"name" jsonschema:"蓝图 id。"`
 }
 
-// handleInspect 是 blueprint_inspect 的审计入口:不存在的蓝图名属入参校验
-// 拒绝 denied,序列化故障 error,其余 success。args 只记录入参 name。
+// handleInspect is the audit entry for blueprint_inspect: an unknown blueprint name is
+// an input validation rejection (denied), a serialization fault is error, the rest
+// success. args records only the input name.
 func handleInspect(a *app) func(context.Context, *mcp.CallToolRequest, inspectIn) (*mcp.CallToolResult, any, error) {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in inspectIn) (*mcp.CallToolResult, any, error) {
 		res, outcome, cause := inspectResult(a, in)
@@ -125,9 +129,9 @@ func inspectResult(a *app, in inspectIn) (*mcp.CallToolResult, string, error) {
 	return res, "success", nil
 }
 
-// blueprintDetailOf 返回单个蓝图的完整详情。ok=false 表示蓝图不存在。
-// 纯函数(不落审计、不产出 MCP 结果形态),供 MCP blueprint_inspect 与 ui
-// 列表页(逐条取 output_path_template / reload_service)共用。
+// blueprintDetailOf returns one blueprint's full detail; ok=false means it does not
+// exist. Pure (no audit, no MCP result shape), shared by MCP blueprint_inspect and the
+// ui list page (which fetches output_path_template / reload_service per row).
 func blueprintDetailOf(a *app, name string) (blueprintDetail, bool) {
 	cb, ok := a.reg.get(name)
 	if !ok {
