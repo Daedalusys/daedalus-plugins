@@ -1,5 +1,6 @@
-// daedalus-shell 的行为测试:真实 MCP 握手断言工具规格,并端到端验证
-// 白名单拒绝(126)、真实执行、净化环境、进程组超时(124)与审计落盘。
+// Behavior tests for daedalus-shell: real MCP handshakes assert the tool spec
+// and end-to-end verify allowlist denial (126), real execution, clean
+// environment, process-group timeout (124) and audit persistence.
 package main
 
 import (
@@ -19,7 +20,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/shellpolicy"
 )
 
-// testConfig 构造指向隔离审计文件的服务器配置(默认白名单 + 30s 超时)。
+// testConfig builds a server config pointing at an isolated audit file (default allowlist + 30s timeout).
 func testConfig(t *testing.T, allowEnv string) serverConfig {
 	t.Helper()
 	return serverConfig{
@@ -30,8 +31,7 @@ func testConfig(t *testing.T, allowEnv string) serverConfig {
 	}
 }
 
-// mustCreateAuditFile 预创建空审计文件:recordAudit 以 create:false 打开,
-// 文件必须已存在才会真正落盘(与 ts 语义一致)。
+// mustCreateAuditFile returns a fresh existing audit file path for a test config.
 func mustCreateAuditFile(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -70,7 +70,7 @@ func connectSession(t *testing.T, cfg serverConfig) (*mcp.ClientSession, context
 	return session, ctx
 }
 
-// callShell 经真实 JSON-RPC 往返调用 shell_exec,解析文本 JSON 回包。
+// callShell calls shell_exec through a real JSON-RPC round trip and parses the text JSON reply.
 func callShell(t *testing.T, session *mcp.ClientSession, ctx context.Context, command string, args []string) (execResult, bool) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -94,7 +94,7 @@ func callShell(t *testing.T, session *mcp.ClientSession, ctx context.Context, co
 	return parsed, res.IsError
 }
 
-// TestShellToolsList_MatchesDenoSpec 断言唯一工具的名称/描述/注解/schema。
+// TestShellToolsList_MatchesDenoSpec asserts the single tool's name/description/annotations/schema.
 func TestShellToolsList_MatchesDenoSpec(t *testing.T) {
 	session, ctx := connectSession(t, testConfig(t, ""))
 	res, err := session.ListTools(ctx, nil)
@@ -109,7 +109,7 @@ func TestShellToolsList_MatchesDenoSpec(t *testing.T) {
 	if tool.Name != "shell_exec" {
 		t.Errorf("工具名 = %q", tool.Name)
 	}
-	// 与 shell_server.ts 逐字一致。
+	// Verbatim against shell_server.ts.
 	wantDesc := "Execute an allowlisted command with arguments safely (read-only / diagnostic). Restricted to an argv allowlist with strict argument path validation and 30s timeout."
 	if tool.Description != wantDesc {
 		t.Errorf("描述漂移:\n got %q\nwant %q", tool.Description, wantDesc)
@@ -145,10 +145,12 @@ func TestShellToolsList_MatchesDenoSpec(t *testing.T) {
 	if !ok {
 		t.Fatalf("properties 缺 args: %v", props)
 	}
-	// Go nil slice 被 SDK 推断为 ["null","array"] 联合类型。这是 Go 类型
-	// 反射产物而非语义漂移:ts 版对 args:null 的处理(shell_server.ts,
-	// Array.isArray 失败 → [])恰好要求 schema 接受显式 null,联合类型比
-	// 字面 "array" 更贴近 ts 行为。断言集合必须含 "array" 且无其它意外成员。
+	// Go's nil slice is inferred by the SDK as the union type ["null","array"].
+	// This is a Go type reflection artifact, not semantic drift: the TS version's
+	// handling of args:null (shell_server.ts, Array.isArray fails → []) in fact
+	// requires the schema to accept explicit null, so the union is closer to TS
+	// behavior than the literal "array". The assertion set must contain "array"
+	// and no other unexpected member.
 	gotTypes := schemaTypes(argsSchema["type"])
 	if !slices.Contains(gotTypes, "array") || len(gotTypes) > 2 || (len(gotTypes) == 2 && !slices.Contains(gotTypes, "null")) {
 		t.Errorf("args type = %v, want array(可含 null)", gotTypes)
@@ -158,7 +160,7 @@ func TestShellToolsList_MatchesDenoSpec(t *testing.T) {
 	}
 }
 
-// schemaTypes 归一化 JSON Schema type 字段(字符串或字符串数组)。
+// schemaTypes normalizes a JSON Schema type field (string or string array).
 func schemaTypes(v any) []string {
 	switch t := v.(type) {
 	case string:
@@ -177,8 +179,8 @@ func schemaTypes(v any) []string {
 	}
 }
 
-// toolArgs 组装 tools/call 参数:nil 时整体省略 args 键
-// (对应 ts 中缺省 args 归一为 [] 的 handler 行为)。
+// toolArgs builds tools/call arguments: nil omits the args key entirely
+// (matching the TS handler that normalizes missing args to []).
 func toolArgs(command string, args []string) map[string]any {
 	m := map[string]any{"command": command}
 	if args != nil {
@@ -187,15 +189,15 @@ func toolArgs(command string, args []string) map[string]any {
 	return m
 }
 
-// TestShellExec_Rejections 覆盖拒绝路径:rm/bash 命令、
-// 非系统 bin 目录、受阻路径参数、覆盖式白名单。
+// TestShellExec_Rejections covers denial paths: rm/bash commands, non-system
+// bin dirs, blocked path arguments, and overriding allowlist.
 func TestShellExec_Rejections(t *testing.T) {
 	tests := []struct {
 		name    string
 		allow   string
 		command string
 		args    []string
-		wantIn  string // stderr 必含子串
+		wantIn  string // substring required in stderr
 	}{
 		{"rm 不在白名单", "", "rm", []string{"-rf", "/"}, "Command 'rm' is not in ALLOW_COMMANDS allowlist"},
 		{"bash 不在白名单", "", "bash", []string{"-c", "echo hi"}, "not in ALLOW_COMMANDS allowlist"},
@@ -230,7 +232,7 @@ func TestShellExec_Rejections(t *testing.T) {
 	}
 }
 
-// TestShellExec_RealCommands 用真实命令证明成功路径与退出码透传。
+// TestShellExec_RealCommands proves the success path and exit-code passthrough with real commands.
 func TestShellExec_RealCommands(t *testing.T) {
 	session, ctx := connectSession(t, testConfig(t, ""))
 
@@ -245,8 +247,9 @@ func TestShellExec_RealCommands(t *testing.T) {
 		t.Errorf("成功路径不应带 error 字段: %v", res.Error)
 	}
 
-	// ls 不存在的路径 → GNU ls 真实退出码 2,原样透传(不是 126/1);
-	// 命令确实跑完,故不是 MCP error,outcome 为 ran_and_failed。
+	// ls on a missing path → real GNU ls exit code 2, passed through unchanged
+	// (not 126/1); the command actually ran, so it is not an MCP error and
+	// outcome is ran_and_failed.
 	res, isErr = callShell(t, session, ctx, "ls", []string{"/tmp/definitely-missing-daedalus-test"})
 	if isErr || res.Returncode != 2 {
 		t.Fatalf("非零退出码透传失败: %+v", res)
@@ -258,15 +261,16 @@ func TestShellExec_RealCommands(t *testing.T) {
 		t.Errorf("ls stderr 异常: %q", res.Stderr)
 	}
 
-	// 空 args(nil)等价缺省,命令可正常执行。
+	// Empty args (nil) is equivalent to omitted; the command runs normally.
 	res, _ = callShell(t, session, ctx, "whoami", nil)
 	if res.Returncode != 0 {
 		t.Errorf("whoami 失败: %+v", res)
 	}
 }
 
-// loadPolicyFixture 载入 testdata 策略夹具并完成包级注入(applyPolicy 与 main
-// 同一条入口),返回策略供构造 cfg;测试结束还原 Default,避免污染同包用例。
+// loadPolicyFixture loads a testdata policy fixture and performs package-level
+// injection (the same applyPolicy entry as main), returning the policy to build
+// a cfg; restores Default at test end to avoid polluting same-package tests.
 func loadPolicyFixture(t *testing.T, name string) *policy.Policy {
 	t.Helper()
 	t.Setenv(policy.EnvPolicyPath, filepath.Join("testdata", name))
@@ -278,7 +282,7 @@ func loadPolicyFixture(t *testing.T, name string) *policy.Policy {
 	return p
 }
 
-// configFor 用已注入的策略构造服务器配置(审计落独立临时文件)。
+// configFor builds a server config from an already-injected policy (audit goes to an isolated temp file).
 func configFor(t *testing.T, p *policy.Policy) serverConfig {
 	t.Helper()
 	return serverConfig{
@@ -289,9 +293,10 @@ func configFor(t *testing.T, p *policy.Policy) serverConfig {
 	}
 }
 
-// TestShellExec_OutcomeMatrix 钉 outcome 四态与 isError 的映射:只有 denied 与
-// timeout 是 MCP error;false 的 rc=1 与启动失败同属 ran_and_failed,是正常结果。
-// 用短超时夹具,超时用例不必等满 5s。
+// TestShellExec_OutcomeMatrix pins the mapping between the four outcome states
+// and isError: only denied and timeout are MCP errors; a false command's rc=1
+// and startup failure are both ran_and_failed, i.e. normal results. Uses the
+// fast-timeout fixture so the timeout case need not wait a full 5s.
 func TestShellExec_OutcomeMatrix(t *testing.T) {
 	p := loadPolicyFixture(t, "policy-fast-timeout.toml")
 	session, ctx := connectSession(t, configFor(t, p))
@@ -303,7 +308,7 @@ func TestShellExec_OutcomeMatrix(t *testing.T) {
 		wantOutcome string
 		wantRC      int
 		wantIsErr   bool
-		wantStderr  string // 非空则前缀断言
+		wantStderr  string // non-empty: prefix assertion
 	}{
 		{"ok", "echo", []string{"outcome-ok"}, shellpolicy.OutcomeOK, 0, false, ""},
 		{"真实非零退出码", "false", nil, shellpolicy.OutcomeRanAndFailed, 1, false, ""},
@@ -333,7 +338,8 @@ func TestShellExec_OutcomeMatrix(t *testing.T) {
 		})
 	}
 
-	// 超时:挂住的 sleep 被进程组 SIGKILL,outcome=timeout 且是 MCP error。
+	// Timeout: a hanging sleep is SIGKILLed by process group, outcome=timeout and
+	// it is an MCP error.
 	res, isErr := callShell(t, session, ctx, "sleep", []string{"30"})
 	if !isErr || res.Outcome != shellpolicy.OutcomeTimeout || res.Returncode != 124 {
 		t.Fatalf("超时用例失败: isErr=%v %+v", isErr, res)
@@ -346,8 +352,9 @@ func TestShellExec_OutcomeMatrix(t *testing.T) {
 	}
 }
 
-// TestShellExec_OutputTruncated 钉输出上限语义:stdout / stderr 各自最多保留
-// max_output_bytes 字节,超出部分丢弃并置 truncated —— 不是错误,不中断执行。
+// TestShellExec_OutputTruncated pins output-cap semantics: stdout and stderr
+// each keep at most max_output_bytes bytes, excess is dropped and flags
+// truncated — not an error, execution is not interrupted.
 func TestShellExec_OutputTruncated(t *testing.T) {
 	p := loadPolicyFixture(t, "policy.toml")
 	cfg := configFor(t, p)
@@ -356,7 +363,8 @@ func TestShellExec_OutputTruncated(t *testing.T) {
 	}
 	session, ctx := connectSession(t, cfg)
 
-	// stdout 超限:echo 输出 200 个 a + 换行 = 201 字节,保留前 64 字节。
+	// stdout over limit: echo prints 200 a's + newline = 201 bytes, first 64
+	// bytes kept.
 	long := strings.Repeat("a", 200)
 	res, isErr := callShell(t, session, ctx, "echo", []string{long})
 	if isErr || res.Returncode != 0 || res.Outcome != shellpolicy.OutcomeOK {
@@ -369,7 +377,8 @@ func TestShellExec_OutputTruncated(t *testing.T) {
 		t.Errorf("stdout 应为前 64 字节,得 %d 字节", len(res.Stdout))
 	}
 
-	// stderr 超限:ls 多个不存在路径,stderr 远超 64 字节;真实退出码 2 仍透传。
+	// stderr over limit: ls several missing paths, stderr well over 64 bytes;
+	// real exit code 2 is still passed through.
 	missing := []string{
 		"/tmp/daedalus-missing-a", "/tmp/daedalus-missing-b",
 		"/tmp/daedalus-missing-c", "/tmp/daedalus-missing-d",
@@ -386,13 +395,15 @@ func TestShellExec_OutputTruncated(t *testing.T) {
 	}
 }
 
-// TestShellExec_CleanEnvOnly 直接验证 execute 层:子进程环境恰为 CLEAN_ENV
-// 两项,零继承(HOME/USER/PATH 覆盖等一律不可见)。
+// TestShellExec_CleanEnvOnly verifies the execute layer directly: the child
+// environment is exactly the two CLEAN_ENV entries, zero inheritance (HOME/USER/
+// PATH overrides are all invisible).
 func TestShellExec_CleanEnvOnly(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/env"); err != nil {
 		t.Skipf("无 /usr/bin/env: %v", err)
 	}
-	// "env" 不在白名单,验证层会拒;因此直测 execute(校验层与执行层解耦的接缝)。
+	// "env" is not on the allowlist, so validation would reject it; test execute
+	// directly (the seam decoupling validation from execution).
 	res := execute(context.Background(), 10*time.Second, policy.Default().Shell.MaxOutputBytes, "/usr/bin/env", nil)
 	if res.Returncode != 0 {
 		t.Fatalf("env 执行失败: %+v", res)
@@ -407,13 +418,16 @@ func TestShellExec_CleanEnvOnly(t *testing.T) {
 	}
 }
 
-// TestShellExec_ProcessGroupTimeout 证明:超时返回 124,且 Setpgid + 组 SIGKILL
-// 消灭后台孙进程(/proc 轮询确认唯一标记时长参数的 sleep 全部消失),不遗留孤儿。
+// TestShellExec_ProcessGroupTimeout proves timeout returns 124 and Setpgid +
+// group SIGKILL eliminates background grandchildren (poll /proc to confirm every
+// sleep carrying the unique marker is gone), leaving no orphan.
 func TestShellExec_ProcessGroupTimeout(t *testing.T) {
-	// 用唯一"非法"时长数字做标记:sleep 接受浮点秒数,不会像垃圾参数那样立即报错退出。
+	// Use a unique "invalid" duration number as a marker: sleep accepts fractional
+	// seconds, so it does not exit immediately like garbage arguments would.
 	const marker = "1234.567891"
 	start := time.Now()
-	// sh -c 启动两个后台 sleep:仅杀 sh 会留下孤儿;杀进程组则全部消失。
+	// sh -c starts two background sleeps: killing only sh leaves orphans; killing
+	// the process group removes all of them.
 	res := execute(
 		context.Background(),
 		time.Second,
@@ -437,7 +451,7 @@ func TestShellExec_ProcessGroupTimeout(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if !procMarkerAlive(t, marker) {
-			return // 全组确认死亡。
+			return // whole group confirmed dead
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("进程组超时后 5s 仍存活的 sleep —— 组 SIGKILL 失效")
@@ -446,7 +460,7 @@ func TestShellExec_ProcessGroupTimeout(t *testing.T) {
 	}
 }
 
-// procMarkerAlive 扫描 /proc/*/cmdline 查找含唯一标记的进程(仅限 Linux)。
+// procMarkerAlive scans /proc/*/cmdline for a process containing the unique marker (Linux only).
 func procMarkerAlive(t *testing.T, marker string) bool {
 	t.Helper()
 	procs, err := filepath.Glob("/proc/[0-9]*/cmdline")
@@ -456,7 +470,7 @@ func procMarkerAlive(t *testing.T, marker string) bool {
 	for _, p := range procs {
 		data, err := os.ReadFile(p)
 		if err != nil {
-			continue // 进程刚退出:忽略竞态。
+			continue // process just exited: ignore race
 		}
 		if strings.Contains(string(data), marker) {
 			return true
@@ -465,10 +479,11 @@ func procMarkerAlive(t *testing.T, marker string) bool {
 	return false
 }
 
-// TestShellExec_AuditLines 验证成功与拒绝两条审计行符合 internal/audit
-// 哈希链 schema(daedalus-shell 身份 + shell_exec 工具名 + outcome 派生),
-// 与 daedalus-copilot / daedalus-host / daedalus-audit 等其他身份共链,
-// 任何工具调用后 daedalus-audit verify 都能通过(不能断链)。
+// TestShellExec_AuditLines verifies that a success and a denial audit line
+// match the internal/audit hash-chain schema (daedalus-shell identity +
+// shell_exec tool name + derived outcome) and share the chain with other
+// identities such as daedalus-copilot / daedalus-host / daedalus-audit, so
+// daedalus-audit verify passes after any tool call (the chain must not break).
 func TestShellExec_AuditLines(t *testing.T) {
 	cfg := testConfig(t, "")
 	session, ctx := connectSession(t, cfg)
@@ -489,12 +504,14 @@ func TestShellExec_AuditLines(t *testing.T) {
 		t.Fatalf("审计行数 = %d, want 2:\n%s", len(lines), data)
 	}
 
-	// 整链验证:daedalus-audit verify 应当不报错地接受两条 entry。
+	// Full chain verification: daedalus-audit verify should accept both entries
+	// without error.
 	if n, err := audit.Verify(cfg.auditPath); err != nil || n != 2 {
 		t.Fatalf("哈希链应通过 2 条,得 n=%d err=%v\n%s", n, err, data)
 	}
 
-	// 第一行:成功路径。顶层 schema 固定,args 嵌套对象保留原字段。
+	// First line: success path. Top-level schema is fixed; the nested args
+	// object keeps its fields.
 	var ok map[string]any
 	if err := json.Unmarshal([]byte(lines[0]), &ok); err != nil {
 		t.Fatalf("成功审计行非法 JSON: %v\n%s", err, lines[0])
@@ -511,9 +528,11 @@ func TestShellExec_AuditLines(t *testing.T) {
 	if ok["prev_hash"] == "" || ok["entry_hash"] == "" || ok["timestamp"] == "" {
 		t.Errorf("哈希链字段缺失或为空: %v", ok)
 	}
-	// 文件行用 sort_keys=True 序列化(与 Python json.dumps(sort_keys=True)
-	// 字节级兼容,保证哈希链跨语言稳定);首键是字母序最小的 args,不验
-	// HasPrefix。stdout 的 IndentJSON 走插入序,那里可以验键序。
+	// File lines are serialized with sort_keys=True (byte-compatible with Python
+	// json.dumps(sort_keys=True), keeping the hash chain stable across
+	// languages); the first key is alphabetically smallest args, so no HasPrefix
+	// assertion here. stdout's IndentJSON uses insertion order, where key order
+	// can be asserted.
 	for _, want := range []string{`"args":`, `"entry_hash":`, `"identity":`, `"outcome":`, `"policy_version":`, `"prev_hash":`, `"timestamp":`, `"tool":`} {
 		if !strings.Contains(lines[0], want) {
 			t.Errorf("成功审计行缺顶层字段 %s: %s", want, lines[0])
@@ -536,7 +555,7 @@ func TestShellExec_AuditLines(t *testing.T) {
 		t.Errorf("args.returncode 应为 0,得 %v", args["returncode"])
 	}
 
-	// 第二行:拒绝路径。outcome=denied,command/returncode 嵌入 args。
+	// Second line: denial path. outcome=denied, command/returncode embedded in args.
 	var bad map[string]any
 	if err := json.Unmarshal([]byte(lines[1]), &bad); err != nil {
 		t.Fatalf("拒绝审计行非法 JSON: %v\n%s", err, lines[1])
@@ -556,10 +575,12 @@ func TestShellExec_AuditLines(t *testing.T) {
 	}
 }
 
-// TestRecordAudit_CreatesFileAndChainsHash 验证 recordAudit 在文件不存在时
-// 会创建文件(经 internal/audit.LogAudit 的 O_CREATE 模式),写入的 entry 立即
-// 进入哈希链;并证明 1 条 entry 也能独立 verify(ts create:false 旧语义已弃用,
-// 与新哈希链格式不兼容;若保留旧行为,daedalus-shell 的工具调用永远断链)。
+// TestRecordAudit_CreatesFileAndChainsHash verifies recordAudit creates the file
+// when it does not exist (via internal/audit.LogAudit's O_CREATE mode) and the
+// written entry immediately enters the hash chain; also proves a single entry
+// verifies independently (the old TS create:false semantics are deprecated and
+// incompatible with the new hash-chain format; keeping the old behavior would
+// make daedalus-shell tool calls perpetually break the chain).
 func TestRecordAudit_CreatesFileAndChainsHash(t *testing.T) {
 	cfg := serverConfig{
 		allow:          shellpolicy.ResolveAllowCommands(""),
@@ -579,13 +600,15 @@ func TestRecordAudit_CreatesFileAndChainsHash(t *testing.T) {
 	}
 }
 
-// policy.toml 单一事实源接线测试:经 DAEDALUS_POLICY_PATH 指向 testdata 后
-// 调用 applyPolicy,断言白名单/路径规则/超时逐字跟随策略文件;测试结束还原
-// 包级默认。
+// policy.toml single-source-of-truth wiring test: DAEDALUS_POLICY_PATH points
+// at testdata, applyPolicy is called, and the test asserts the allowlist/path
+// rules/timeout follow the policy file verbatim; restores package defaults at
+// test end.
 
-// TestPolicyInjection_FollowsPolicyToml 证明策略注入端到端生效:
-// 现状白名单里的 uname 被策略移除 → 126 拒绝;策略新增的 echo → 真实执行;
-// blocked/前缀规则跟随 [shell] 表;超时跟随 timeout_ms。
+// TestPolicyInjection_FollowsPolicyToml proves policy injection works end to
+// end: uname, on the default allowlist, is removed by policy → 126 denial; echo
+// added by policy → really executes; blocked/prefix rules follow the [shell]
+// table; timeout follows timeout_ms.
 func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	t.Setenv(policy.EnvPolicyPath, filepath.Join("testdata", "policy.toml"))
 	p, err := applyPolicy()
@@ -597,8 +620,9 @@ func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	if shellpolicy.Timeout != 5*time.Second {
 		t.Fatalf("timeout_ms 未注入: %v, want 5s", shellpolicy.Timeout)
 	}
-	// 路径规则跟随策略:blocked=/root 生效,blocked=/etc/shadow 不再特殊
-	//(但仍在白名单外),前缀仅 /tmp。
+	// Path rules follow policy: blocked=/root takes effect, blocked=/etc/shadow is
+	// no longer special (but is still outside the allowlist), and the only prefix
+	// is /tmp.
 	if _, err := shellpolicy.ValidatePath("/root/.ssh/id_rsa"); err == nil ||
 		!strings.Contains(err.Error(), "blocked path") {
 		t.Errorf("策略 blocked_paths=[/root] 未生效: %v", err)
@@ -624,8 +648,8 @@ func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	}
 }
 
-// TestPolicyInjection_AllowCommandsEnvReplacesPolicy 证明 ALLOW_COMMANDS
-// 在"策略文件来源"之上仍维持 REPLACE(非并集)语义。
+// TestPolicyInjection_AllowCommandsEnvReplacesPolicy proves ALLOW_COMMANDS still
+// keeps REPLACE (not union) semantics on top of the policy file source.
 func TestPolicyInjection_AllowCommandsEnvReplacesPolicy(t *testing.T) {
 	t.Setenv(policy.EnvPolicyPath, filepath.Join("testdata", "policy.toml"))
 	p, err := applyPolicy()
@@ -648,9 +672,9 @@ func TestPolicyInjection_AllowCommandsEnvReplacesPolicy(t *testing.T) {
 	}
 }
 
-// TestPolicyInjection_CorruptRefusesStartup 固定 fail-closed:
-// 损坏 TOML → applyPolicy 报错,服务器 main 据此拒绝启动;
-// 与"文件缺失默认 fail-closed 拒启"严格区分。
+// TestPolicyInjection_CorruptRefusesStartup pins fail-closed: corrupt TOML makes
+// applyPolicy return an error and the server's main refuses to start on it;
+// strictly distinct from "missing file defaults to fail-closed refusal".
 func TestPolicyInjection_CorruptRefusesStartup(t *testing.T) {
 	t.Setenv(policy.EnvPolicyPath, filepath.Join("testdata", "corrupt.toml"))
 	if _, err := applyPolicy(); err == nil {
@@ -658,17 +682,19 @@ func TestPolicyInjection_CorruptRefusesStartup(t *testing.T) {
 	}
 }
 
-// TestPolicyInjection_MissingFailClosed 固定缺失语义:无 policy.toml 时
-// LoadOrDefault 默认 fail-closed 拒绝启动;仅 DAEDALUS_POLICY_MODE=development
-// 显式 opt-in 才回退 Default,回退结果与现状硬编码常量一致(16 命令)。
+// TestPolicyInjection_MissingFailClosed pins missing semantics: with no
+// policy.toml, LoadOrDefault defaults to fail-closed refusal; only explicit
+// DAEDALUS_POLICY_MODE=development opts into Default, which matches the default
+// 16 commands.
 func TestPolicyInjection_MissingFailClosed(t *testing.T) {
 	t.Setenv(policy.EnvPolicyPath, filepath.Join(t.TempDir(), "absent.toml"))
-	// 显式指向不存在 → 硬错误(不静默降级):
+	// Explicit path to a missing file → hard error (no silent downgrade):
 	if _, err := policy.Load(""); err == nil {
 		t.Fatal("显式指向缺失应报 IO 错误")
 	}
-	// 清空 env 后再验证开发态回溯不可得(chdir 到临时目录,测试结束自动还原)
-	// 时的缺失 fail-closed 与 development 回退:
+	// After clearing env, verify missing-policy fail-closed and development
+	// fallback when dev fallback lookup is unavailable (chdir to a temp dir,
+	// restored automatically at test end):
 	t.Setenv(policy.EnvPolicyPath, "")
 	t.Chdir(t.TempDir())
 	if _, err := os.Stat(policy.ProductionPath); err == nil {

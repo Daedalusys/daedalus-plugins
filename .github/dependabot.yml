@@ -1,27 +1,35 @@
-# Dependabot 配置
+# Dependabot configuration
 #
-# 背景:三仓的 workflow 已把 uses 全部钉到 40 位 SHA(#58 / #33 / #68),tag 不再
-# 跟随上游自动漂移。好处是供应链面收敛(见 issue #50 讨论里对 ubuntu-latest 漂移
-# 的教训);代价是 action 版本要人工跟进 —— 这正是本文件负责的部分。
+# Background: the three repos' workflows pin every uses to a 40-char SHA
+# (#58 / #33 / #68), so tags no longer drift with upstream automatically. The
+# benefit is a narrowed supply-chain surface (see the lesson on ubuntu-latest
+# drift in the issue #50 discussion); the cost is manual follow-up on action
+# versions — which is exactly what this file handles.
 #
-# 为什么全部 group 成一个 PR:钉 SHA 的写法下,一次升级会同时改动 workflow 里的
-# SHA 与尾注释(`# v4`)。逐个开 PR 会变成 6 个近乎相同、且每个都要人工核对
-# SHA↔版本的评审负担。合并成单个 PR 后,一次核对全部。
+# Why group everything into one PR: under SHA pinning, an upgrade changes both
+# the SHA and the trailing comment (`# v4`) in the workflow. One PR per action
+# would become 6 near-identical PRs, each needing manual SHA↔version
+# verification. A single grouped PR verifies everything at once.
 #
-# 评审要点(人工,不可省):
-#   1. 核对 SHA 与尾注释的版本号是否对应 —— dependabot 偶尔会把 `# v4` 注释留在
-#      旧版本而 SHA 已指向新版本;
-#   2. `denoland/setup-deno` 的 v2 是 branch 而非 tag(该仓无浮动 v2 tag),升级信号
-#      依赖 branch 移动,dependabot 的跟随行为与 tag 场景不同,需特别留意;
-#   3. 合并前确认对应 CI run 绿。
+# Review checklist (manual, not optional):
+#   1. Verify the SHA matches the version in the trailing comment — dependabot
+#      occasionally leaves the `# v4` comment at the old version while the SHA
+#      points to the new one;
+#   2. `denoland/setup-deno` v2 is a branch rather than a tag (that repo has no
+#      floating v2 tag), so upgrade signals depend on branch movement;
+#      dependabot's follow behavior differs from the tag case and needs extra
+#      attention;
+#   3. Confirm the corresponding CI run is green before merging.
 version: 2
 
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      # 刻意避开整点 —— 整点是全网 dependabot 提交的高峰,错开能减少基础设施抖动。
-      # 三仓刻意错开到不同时段,避免同时涌来 3 个 PR。
+      # Deliberately avoid the top of the hour — that is peak dependabot
+      # submission time across the network, and staggering reduces
+      # infrastructure blips. The three repos deliberately stagger to different
+      # windows so 3 PRs do not arrive at once.
       interval: weekly
       day: tuesday
       time: "05:43"
@@ -35,13 +43,15 @@ updates:
       - dependencies
       - ci
     groups:
-      # 全部 action 合成一个 PR,理由见文件头
+      # Group all actions into one PR, rationale in the file header
       github-actions:
         patterns:
           - "*"
 
-  # Go module 依赖。是否纳入取决于是否需要 pin 到具体 minor —— 当前仓的 go.mod
-  # 已是精确版本,故先不开,待需要时再启用(见各自 AGENTS.md 的模块管理约定)。
+  # Go module dependencies. Whether to include them depends on whether specific
+  # minors need pinning — this repo's go.mod already uses exact versions, so
+  # leave it off for now and enable when needed (see each AGENTS.md's module
+  # management convention).
   # - package-ecosystem: gomod
   #   directory: /
   #   schedule:

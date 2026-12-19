@@ -1,6 +1,8 @@
-// audit.go —— dupe 的哈希链审计写入面:落点解析与 recordAudit。
-// 家族约定:helper 各服务器各持本地副本,不做跨插件共享。两个扫描工具均为
-// 只读,审计尽力而为:写入失败只留 stderr 线索,不改变工具结果。
+// audit.go — dupe hash-chain audit write surface: path resolution and
+// recordAudit. Family convention: each server keeps its own local copy of the
+// helper rather than sharing it across plugins. Both scan tools are read-only
+// and audit is best effort: write failure only leaves a stderr clue and never
+// changes the tool result.
 package main
 
 import (
@@ -11,13 +13,14 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// policyAuditLogPath 是启动期 applyPolicy 捕获的策略 [audit].log_path。
-// 同一身份分裂写进多条链会让 daedalus-audit verify 必判断链,故全插件统一解析链。
+// policyAuditLogPath holds [audit].log_path captured by applyPolicy at startup.
+// Splitting one identity across chains makes daedalus-audit verify fail its
+// chain check, so every plugin resolves the chain the same way.
 var policyAuditLogPath string
 
-// resolveAuditPath 解析审计日志落点:DAEDALUS_AUDIT_LOG_PATH 环境变量优先,
-// 其次策略 [audit].log_path,皆空则由 LogAudit 回退 DefaultLogPath()
-// (与 daedalus-shell 的 auditPath 同一链序)。
+// resolveAuditPath resolves the audit log destination:
+// DAEDALUS_AUDIT_LOG_PATH wins, then policy [audit].log_path; when both are
+// empty LogAudit falls back to DefaultLogPath(). Same order as auditPath in daedalus-shell.
 func resolveAuditPath() string {
 	if v := os.Getenv(audit.EnvLogPath); v != "" {
 		return v
@@ -25,8 +28,9 @@ func resolveAuditPath() string {
 	return policyAuditLogPath
 }
 
-// recordAudit 追加一条哈希链审计条目;args 只携带工具入参字段,
-// denied/error 附带截断后的 error 摘要,失败恒落一行 stderr 警告。
+// recordAudit appends one hash-chain audit entry; args carries only tool input
+// fields, denied/error include a truncated error summary, and failure always
+// logs one stderr warning line.
 func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	if cause != nil {
 		args["error"] = shortErrText(cause)
@@ -50,7 +54,7 @@ func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	}
 }
 
-// shortErrText 截取错误消息,防超长 I/O 输出灌进哈希载荷。
+// shortErrText truncates error text so long I/O output cannot flood the hash payload.
 func shortErrText(err error) string {
 	const maxRunes = 200
 	r := []rune(err.Error())

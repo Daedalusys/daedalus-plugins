@@ -1,14 +1,13 @@
-// Command daedalus-dupe 是大文件与重复文件扫描能力 MCP 服务器(stdio JSON-RPC)。
-//
-// 提供 2 个只读工具:scan_large(递归遍历单目录,按体积降序返回 top_n 个普通
-// 文件)与 scan_dupes(在目录集合内按 size_only / first_1mb / sha256 找重复
-// 分组,给出每组可回收空间 wasted_bytes 与是否同目录)。
-//
-// 与 fs 同属 L0 只读能力:所有路径先经 daedalus-sdk/pathguard 白名单校验
-// (默认 /home、/var/log、/tmp),不写文件、不调外部进程、不发网络请求。白名单
-// 启动时从 shared/policy.toml 读取注入:缺失或损坏一律 fail-closed 拒启
-// (回退 Default 需 DAEDALUS_POLICY_MODE=development 显式 opt-in)。长扫描经 MCP notifications/progress 上报进度,不打印日志
-// 以免污染 JSON-RPC 数据流。
+// Command daedalus-dupe is the large-file and duplicate-file scanning MCP
+// server (stdio JSON-RPC). It exposes 2 read-only tools: scan_large returns the
+// top_n regular files by size descending; scan_dupes groups duplicates by
+// size_only / first_1mb / sha256, reporting wasted_bytes and same-dir status.
+// Like fs it is L0 read-only: paths pass the pathguard allowlist loaded from
+// shared/policy.toml at startup, and missing or corrupt policy fails closed
+// (falling back to Default requires explicit DAEDALUS_POLICY_MODE=development).
+// It writes no files, spawns no process and makes no network request; long
+// scans report progress via MCP notifications/progress rather than log lines
+// that would pollute the JSON-RPC stream.
 package main
 
 import (
@@ -35,20 +34,20 @@ import (
 
 const serverName = "daedalus-dupe"
 
-// scan_dupes 支持的三种重复判定算法标识;表外取值一律报错。
+// The three duplicate-detection algorithm identifiers supported by scan_dupes; any other value errors.
 const (
 	algoSizeOnly = "size_only"
 	algoFirst1MB = "first_1mb"
 	algoSHA256   = "sha256"
 )
 
-const firstChunkSize = 1 << 20 // first_1mb 参与哈希的文件头长度
-const defaultTopN = 20         // scan_large 未给 top_n 时的默认条数
-const progressStep = 100       // 每处理这么多文件上报一次 MCP 进度
+const firstChunkSize = 1 << 20 // number of leading bytes hashed by first_1mb
+const defaultTopN = 20         // default entry count when scan_large has no top_n
+const progressStep = 100       // report MCP progress every this many files
 
-// MCP go-sdk v1.8.0 的 ToolAnnotations.DestructiveHint / OpenWorldHint 字段
-// 类型为 *bool,且 SDK 未导出取址助手,故按实证形态声明包级哨兵变量后取址
-// (直接写 plain false 字面量无法通过编译)。
+// In MCP go-sdk v1.8.0 ToolAnnotations.DestructiveHint / OpenWorldHint are
+// *bool and the SDK exports no address-of helper, so package-level sentinel
+// vars are declared and their addresses taken (plain false literals do not compile).
 var nonDestructive = false
 var closedWorld = false
 
@@ -83,15 +82,16 @@ type scannedFile struct {
 	path  string
 	size  int64
 	mtime time.Time
-	// dev/ino 是硬链接折叠的判据:同一 (dev, ino) 即同一份数据。
-	// 不带 json tag —— 本类型是内部结构,不进 JSON 输出。
+	// dev/ino is the criterion for hardlink folding: the same (dev, ino) means
+	// the same data. No json tag — this type is internal and does not enter JSON output.
 	dev uint64
 	ino uint64
 }
 
 func main() {
-	// 单一事实源:启动时读 shared/policy.toml 并注入 pathguard。缺失/损坏/字段
-	// 缺失一律 fail-closed → 拒绝启动(仅 development opt-in 才回退 Default())。
+	// Single source of truth: shared/policy.toml is read at startup and injected
+	// into pathguard. Missing, corrupt or incomplete policy fails closed and
+	// refuses to start (only development opt-in falls back to Default()).
 	if err := applyPolicy(); err != nil {
 		fmt.Fprintf(os.Stderr, "%s server error: %v\n", serverName, err)
 		os.Exit(1)
@@ -99,8 +99,8 @@ func main() {
 
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,保持 stdout
-	// 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors from Run go to stderr so
+	// the stdout JSON-RPC stream stays intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -110,10 +110,11 @@ func main() {
 	}
 }
 
-// applyPolicy 加载策略(缺失默认 fail-closed,development opt-in 才回退
-// Default)并把 [fs].allowed_dirs 注入
-// pathguard 包级白名单。与测试共用同一入口:测试经 DAEDALUS_POLICY_PATH 指向
-// testdata 后调用本函数即可演练白名单跟随。
+// applyPolicy loads policy (missing defaults to fail-closed; only development
+// opt-in falls back to Default) and injects [fs].allowed_dirs into pathguard's
+// package-level allowlist. Shared with tests through the same entry point: a
+// test sets DAEDALUS_POLICY_PATH to testdata and calls this function to
+// exercise allowlist following.
 func applyPolicy() error {
 	p, err := policy.LoadOrDefault()
 	if err != nil {
@@ -124,9 +125,11 @@ func applyPolicy() error {
 	return nil
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes normal termination: stdin client disconnect
+// (context.Canceled / EOF) and the SDK's internal
+// jsonrpc2.ErrServerClosing ("server is closing: ..."). ErrServerClosing lives
+// in an internal package and cannot be matched with errors.Is, so it is
+// classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -165,9 +168,9 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// scanLarge 遍历 in.Dir,按体积降序返回最大的 top_n 个普通文件。目录符号链接
-// 一律不跟随(防白名单逃逸与目录环);单层目录读取失败跳过而不中断整体扫描。
-// 只读工具,审计尽力而为。
+// scanLarge walks in.Dir and returns the largest top_n regular files by size
+// descending. Symlinks are never followed (prevents allowlist escape and
+// directory cycles); a single directory read failure is skipped. Best-effort audit.
 func scanLarge(ctx context.Context, req *mcp.CallToolRequest, in ScanLargeInput) (*mcp.CallToolResult, any, error) {
 	res, goErr, outcome, cause := scanLargeResult(ctx, req, in)
 	recordAudit("scan_large", outcome, map[string]any{
@@ -230,11 +233,11 @@ func scanLargeResult(ctx context.Context, req *mcp.CallToolRequest, in ScanLarge
 	return textResult(string(encoded)), nil, "success", nil
 }
 
-// scanDupes 在 in.Dirs 目录集合内按 in.Algo 找出重复文件分组。算法语义:
-//   - size_only:仅按文件体积分桶,桶内 >= 2 个即成组(最快、可能误报);
-//   - first_1mb:按文件头 1 MiB 的 SHA-256 分组(适合大文件快速预筛);
-//   - sha256:按整文件 SHA-256 分组(最准、需要完整读取);
-//   - 每个目录先过 pathguard;同一路径跨目录去重,防止重复计数。
+// scanDupes finds duplicate groups in in.Dirs by in.Algo:
+//   - size_only: bucket by size alone, >= 2 forms a group (fastest, may false-positive);
+//   - first_1mb: group by SHA-256 of the first 1 MiB (quick large-file prefilter);
+//   - sha256: group by whole-file SHA-256 (most accurate, requires full read);
+//   - every dir passes pathguard; paths dedupe across dirs to avoid double counting.
 func scanDupes(ctx context.Context, req *mcp.CallToolRequest, in ScanDupesInput) (*mcp.CallToolResult, any, error) {
 	res, goErr, outcome, cause := scanDupesResult(ctx, req, in)
 	recordAudit("scan_dupes", outcome, map[string]any{
@@ -277,7 +280,8 @@ func scanDupesResult(ctx context.Context, req *mcp.CallToolRequest, in ScanDupes
 		roots = append(roots, safeDir)
 	}
 
-	// 采集阶段:跨根目录按路径去重(嵌套根目录会重复看到同一文件)。
+	// Collection phase: deduplicate by path across roots (nested roots would
+	// otherwise see the same file twice).
 	seen := make(map[string]struct{})
 	files := make([]scannedFile, 0)
 	for _, root := range roots {
@@ -293,7 +297,8 @@ func scanDupesResult(ctx context.Context, req *mcp.CallToolRequest, in ScanDupes
 		}
 	}
 
-	// 分组阶段进度从"已采集文件总数"起算,保持单调递增。
+	// Grouping-phase progress starts from the total collected file count so it
+	// stays monotonically increasing.
 	groups, err := groupDuplicates(ctx, files, in.Algo, func(done int) {
 		reportProgress(ctx, req, len(files)+done)
 	})
@@ -313,11 +318,12 @@ func scanDupesResult(ctx context.Context, req *mcp.CallToolRequest, in ScanDupes
 	return textResult(string(encoded)), nil, "success", nil
 }
 
-// walkFiles 以显式栈深度优先遍历 root(显式 os.Lstat,不用 filepath.WalkDir
-// 的隐式行为),把 size >= minSize 的普通文件交给 emit:
-//   - 符号链接(含指向目录的链接)一律跳过,既防白名单逃逸也防目录环;
-//   - 目录不可读、条目 Lstat 失败等局部错误跳过,不中断整体扫描;
-//   - 每轮迭代检查 ctx 取消;每 progressStep 个文件回调一次 progress(可为 nil)。
+// walkFiles walks root depth-first with an explicit stack and os.Lstat (not
+// filepath.WalkDir), handing regular files with size >= minSize to emit:
+//   - symlinks are always skipped, preventing allowlist escape and directory cycles;
+//   - local errors (unreadable dir, failed Lstat) are skipped, not fatal;
+//   - ctx cancellation is checked each iteration; progress (may be nil) runs
+//     once every progressStep files.
 func walkFiles(ctx context.Context, root string, minSize int64, emit func(*scannedFile), progress func(int)) error {
 	stack := []string{root}
 	scanned := 0
@@ -332,7 +338,7 @@ func walkFiles(ctx context.Context, root string, minSize int64, emit func(*scann
 
 		dirEntries, err := os.ReadDir(dir)
 		if err != nil {
-			continue // 权限不足/竞态删除:跳过该目录。
+			continue // insufficient permission or race deletion: skip this directory
 		}
 		for _, entry := range dirEntries {
 			select {
@@ -343,25 +349,26 @@ func walkFiles(ctx context.Context, root string, minSize int64, emit func(*scann
 			path := filepath.Join(dir, entry.Name())
 			info, err := os.Lstat(path)
 			if err != nil {
-				continue // 扫描期间消失的条目:跳过。
+				continue // entry vanished during scan: skip
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				continue // 符号链接绝不跟随。
+				continue // never follow symlinks
 			}
 			if info.IsDir() {
 				stack = append(stack, path)
 				continue
 			}
 			if !info.Mode().IsRegular() || info.Size() < minSize {
-				continue // 设备/管道/套接字与不达标的文件不参与统计。
+				continue // devices/pipes/sockets and files below minSize do not participate in stats
 			}
 			scanned++
 			if progress != nil && scanned%progressStep == 0 {
 				progress(scanned)
 			}
-			// inode 标识随条目一起采集:硬链接的多个路径共享同一 (dev, ino),
-			// 折叠阶段据此判定它们是同一份数据。取不到 stat 时 dev/ino 留 0,
-			// 折叠阶段会保守地不折叠。
+			// inode identity is collected with each entry: multiple hardlink paths
+			// share one (dev, ino), which the folding phase uses to treat them as
+			// one copy of the data. When stat is unavailable dev/ino stay 0, and the
+			// folding phase conservatively does not fold them.
 			sf := scannedFile{path: path, size: info.Size(), mtime: info.ModTime()}
 			if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 				sf.dev, sf.ino = uint64(stat.Dev), stat.Ino
@@ -372,10 +379,12 @@ func walkFiles(ctx context.Context, root string, minSize int64, emit func(*scann
 	return nil
 }
 
-// groupDuplicates 按 algo 分组,仅保留 >= 2 个成员的分组;读取失败的单个文件
-// 跳过而不中断整体扫描。分组按 wasted_bytes 降序、group_id 升序输出。
+// groupDuplicates groups by algo and keeps only groups with >= 2 members; a
+// single unreadable file is skipped without aborting the whole scan. Groups are
+// output by wasted_bytes descending, then group_id ascending.
 func groupDuplicates(ctx context.Context, files []scannedFile, algo string, progress func(int)) ([]dupeGroup, error) {
-	// 硬链接先折叠:同一 inode 的多个路径只算一份数据,不该被报成重复。
+	// Fold hardlinks first: multiple paths to the same inode are one copy of the
+	// data and must not be reported as duplicates.
 	files = collapseHardlinks(files)
 
 	buckets := make(map[string][]scannedFile)
@@ -427,21 +436,23 @@ func groupDuplicates(ctx context.Context, files []scannedFile, algo string, prog
 	return groups, nil
 }
 
-// sameInode 判两个条目是否同一 inode。必须连 dev 一起比:不同挂载点可能有
-// 相同的 Ino,只看 Ino 会把无关文件误折叠。
+// sameInode compares whether two entries are the same inode. dev must be
+// compared too: different mounts can share an Ino, and comparing Ino alone
+// would wrongly fold unrelated files.
 func sameInode(a, b scannedFile) bool {
 	return a.dev == b.dev && a.ino == b.ino
 }
 
-// collapseHardlinks 把同一 inode 的多个路径折叠成一个代表(取首次出现)。
-// 硬链接并不多占空间,把它们算成重复会虚高 wasted_bytes。
-// dev/ino 都为 0 表示该条目没采到 inode 信息(取不到 stat 时),此时不做折叠,
-// 以免把互不相关的文件误并成一份。
+// collapseHardlinks folds paths sharing an inode into one representative (first
+// seen); hardlinks do not consume extra space, so counting them would inflate
+// wasted_bytes. dev/ino both 0 means stat unavailable: no folding, avoiding
+// wrongly merging unrelated files.
 func collapseHardlinks(files []scannedFile) []scannedFile {
 	out := make([]scannedFile, 0, len(files))
 	seen := make(map[[2]uint64]bool, len(files))
-	// 取不到 stat 的条目 dev/ino 都留在零值:它们彼此会被判成同一 inode,
-	// 故以零值条目为哨兵,这类条目一律原样保留、不参与折叠。
+	// Entries without stat keep dev/ino at zero: they would otherwise all compare
+	// as the same inode, so zero-value entries act as a sentinel and are always
+	// kept as-is, never folded.
 	var noInode scannedFile
 	for _, f := range files {
 		if sameInode(f, noInode) {
@@ -458,10 +469,9 @@ func collapseHardlinks(files []scannedFile) []scannedFile {
 	return out
 }
 
-// groupKey 计算单个文件的分组键:
-//   - size_only → "size-<字节数>";
-//   - first_1mb → "first1mb-<头 1 MiB 的 sha256 前 16 位>";
-//   - sha256 → "sha256-<整文件 sha256 前 16 位>"。
+// groupKey computes the grouping key for one file:
+//   - size_only → "size-<bytes>"; first_1mb / sha256 → prefix + first 16 hex
+//     chars of the sha256 digest ("first1mb-" / "sha256-").
 func groupKey(ctx context.Context, f scannedFile, algo string) (string, error) {
 	switch algo {
 	case algoSizeOnly:
@@ -480,8 +490,9 @@ func groupKey(ctx context.Context, f scannedFile, algo string) (string, error) {
 	}
 }
 
-// digestFile 流式计算文件摘要:first_1mb 只读前 1 MiB,sha256 读完整文件;
-// 每次读循环都检查 ctx 取消,避免大文件卡住退出。
+// digestFile streams a file digest: first_1mb reads only the first 1 MiB, sha256
+// reads the whole file; ctx cancellation is checked every read loop so huge
+// files do not stall shutdown.
 func digestFile(ctx context.Context, path, algo string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -525,8 +536,9 @@ func digestFile(ctx context.Context, path, algo string) (string, error) {
 	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
 }
 
-// wastedBytes 计算组内可回收空间:总和减去保留一份所需的体积
-// (成员体积不齐时按最大者保留,如 first_1mb 的前缀碰撞组)。
+// wastedBytes computes reclaimable space in a group: total minus the one copy
+// that must be kept (when member sizes differ, keep the largest, e.g. a
+// first_1mb prefix-collision group).
 func wastedBytes(bucket []scannedFile) int64 {
 	var total, largest int64
 	for _, f := range bucket {
@@ -551,8 +563,9 @@ func sameDir(paths []string) bool {
 	return true
 }
 
-// reportProgress 经 MCP 协议级 notifications/progress 上报已扫描文件数;
-// req / req.Session 为 nil(直接单测调用)时静默跳过。
+// reportProgress reports the scanned file count via MCP protocol-level
+// notifications/progress; silently skipped when req / req.Session is nil
+// (direct unit-test call).
 func reportProgress(ctx context.Context, req *mcp.CallToolRequest, scanned int) {
 	if req == nil || req.Session == nil {
 		return
@@ -569,7 +582,8 @@ func textResult(text string) *mcp.CallToolResult {
 	}
 }
 
-// toolError 构造错误结果:isError=true,文本为 "Error: " + 错误消息(与 fs 一致)。
+// toolError builds an error result: isError=true, text is "Error: " + error
+// message (same as fs).
 func toolError(err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: "Error: " + err.Error()}},

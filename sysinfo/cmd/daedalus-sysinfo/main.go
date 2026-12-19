@@ -1,12 +1,15 @@
-// Command daedalus-sysinfo 是系统信息能力 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-sysinfo is the system information capability MCP server
+// (stdio JSON-RPC, read-only).
 //
-// 行为规格源:sysinfo_server.py。提供 3 个工具(os_release / hardware_info /
-// network_status),全部为只读:仅读取 /etc/os-release、/usr/lib/os-release、
-// /proc 下的文本与 statfs,以及执行只读的 `ip ... show` 查询;绝不暴露任何
-// 写入/配置操作。
+// Behavior spec source: sysinfo_server.py. It exposes 3 tools (os_release /
+// hardware_info / network_status), all read-only: it only reads
+// /etc/os-release, /usr/lib/os-release, text and statfs under /proc, and runs
+// read-only `ip ... show` queries; it never exposes any write/configuration
+// operation.
 //
-// 工具名、无参 schema 与描述文本均与 py 版逐字一致;查询逻辑在
-// internal/sysinfo,错误文案逐字对齐 sysinfo_server.py。
+// Tool names, no-args schema and description text all match the py version
+// verbatim; query logic lives in internal/sysinfo, and error texts align
+// verbatim with sysinfo_server.py.
 package main
 
 import (
@@ -31,11 +34,14 @@ import (
 
 const serverName = "daedalus-sysinfo"
 
-// recordAudit 追加一条哈希链审计条目(只读工具,尽力而为,失败仅留一行
-// stderr 警告)。sysinfo 无参数工具不存在验证拒绝路径,且 SDK 把采集故障
-// 折叠进返回载荷的 error 键而非错误结果,故成功按 "success" 记录;仅当结果
-// 本身 isError(如序列化失败)按 "error"。本插件未接入 policy.toml,不传
-// LogPath,由 LogAudit 回退 DefaultLogPath()(与 daedalus-shell 解析链一致)。
+// recordAudit appends one hash-chain audit entry (read-only tool, best effort;
+// failure only leaves one stderr warning line). sysinfo's no-argument tools
+// have no validation denial path, and the SDK folds collection failures into
+// the returned payload's error key rather than an error result, so success is
+// recorded as "success"; only when the result itself isError (e.g. serialization
+// failure) is it recorded as "error". This plugin is not wired to policy.toml
+// and passes no LogPath, so LogAudit falls back to DefaultLogPath() (same chain
+// as daedalus-shell).
 func recordAudit(tool string, res *mcp.CallToolResult) {
 	outcome := "success"
 	args := map[string]any{}
@@ -65,7 +71,7 @@ func recordAudit(tool string, res *mcp.CallToolResult) {
 	}
 }
 
-// shortText 截取错误文本,防超大载荷灌进哈希链。
+// shortText truncates error text so oversized payloads cannot flood the hash chain.
 func shortText(s string) string {
 	const maxRunes = 200
 	r := []rune(s)
@@ -75,17 +81,17 @@ func shortText(s string) string {
 	return string(r)
 }
 
-// emptyIn 是三个无参工具的输入类型(客户端 arguments 必须是 JSON 对象)。
+// emptyIn is the input type of all three no-arg tools (client arguments must be a JSON object).
 type emptyIn struct{}
 
-// noArgsSchema 对应 FastMCP 对无参工具生成的 {"type": "object"} 输入模式。
+// noArgsSchema matches FastMCP's {"type": "object"} input schema generated for no-arg tools.
 var noArgsSchema = &jsonschema.Schema{Type: "object"}
 
 func main() {
 	server := newServer(sysinfo.NewService(nil, "", nil))
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors from Run go to stderr so
+	// the stdout JSON-RPC stream stays intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -95,9 +101,11 @@ func main() {
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes normal termination: stdin client disconnect
+// (context.Canceled / EOF) and the SDK's internal
+// jsonrpc2.ErrServerClosing ("server is closing: ..."). ErrServerClosing lives
+// in an internal package and cannot be matched with errors.Is, so it is
+// classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -111,29 +119,31 @@ func newServer(svc *sysinfo.Service) *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk v1.7.0 的 DestructiveHint 为 *bool 且 SDK 未导出取址助手,
-	// 按实证形态用局部变量取址(只读工具必然非破坏性)。
+	// In go-sdk v1.7.0 DestructiveHint is *bool and the SDK exports no address-of
+	// helper, so locals are used for the addresses (read-only tools are
+	// necessarily non-destructive).
 	nonDestructive := false
 	annotations := &mcp.ToolAnnotations{
-		ReadOnlyHint:    true, // 三工具皆为只读系统信息
+		ReadOnlyHint:    true, // all three tools are read-only system information
 		DestructiveHint: &nonDestructive,
 		IdempotentHint:  true,
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "os_release", // 与 py 函数名完全一致
+		Name:        "os_release", // matches the py function name exactly
 		Description: "解析并返回操作系统发行版信息（只读）。\n\n读取 /etc/os-release 或 /usr/lib/os-release。\n\n返回：\n    将发行版属性键映射到字符串值的字典。",
 		InputSchema: noArgsSchema,
 		Annotations: annotations,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyIn) (*mcp.CallToolResult, any, error) {
-		// py 版返回 dict → FastMCP 以 JSON 文本(indent=2)呈现。
+		// The py version returns dict → FastMCP renders it as JSON text
+		// (indent=2).
 		res := jsonResult(svc.OSRelease())
 		recordAudit("os_release", res)
 		return res, nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "hardware_info", // 与 py 函数名完全一致
+		Name:        "hardware_info", // matches the py function name exactly
 		Description: "返回 CPU、内存和磁盘使用信息（只读）。\n\n从 /proc/cpuinfo 读取 CPU 信息，从 /proc/meminfo 读取内存信息，\n并通过 shutil.disk_usage 读取根文件系统磁盘使用情况。\n\n返回：\n    包含 cpu、memory 和 disk 统计信息的字典。",
 		InputSchema: noArgsSchema,
 		Annotations: annotations,
@@ -144,7 +154,7 @@ func newServer(svc *sysinfo.Service) *mcp.Server {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "network_status", // 与 py 函数名完全一致
+		Name:        "network_status", // matches the py function name exactly
 		Description: "返回网络接口和地址状态（只读）。\n\n如果可用，通过 `ip -j addr show` 查询网络信息，\n回退到解析 `/proc/net/dev`。\n\n返回：\n    包含网络接口统计信息和详细信息的字典。",
 		InputSchema: noArgsSchema,
 		Annotations: annotations,
@@ -157,8 +167,9 @@ func newServer(svc *sysinfo.Service) *mcp.Server {
 	return server
 }
 
-// jsonResult 对应 Python FastMCP 的 json.dumps(..., ensure_ascii=False,
-// indent=2);Go 端用 SetEscapeHTML(false) + SetIndent("  ") 等价实现。
+// jsonResult mirrors Python FastMCP's json.dumps(..., ensure_ascii=False,
+// indent=2); Go implements it equivalently with SetEscapeHTML(false) +
+// SetIndent("  ").
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -167,7 +178,8 @@ func jsonResult(v any) *mcp.CallToolResult {
 	if err := enc.Encode(v); err != nil {
 		return toolError(err)
 	}
-	// Encoder.Encode 追加换行,py json.dumps 不带,尾部去除。
+	// Encoder.Encode appends a newline that py json.dumps does not have; trim it
+	// at the end.
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(buf.String(), "\n")}},
 	}

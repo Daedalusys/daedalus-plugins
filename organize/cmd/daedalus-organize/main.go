@@ -1,19 +1,24 @@
-// Command daedalus-organize 是按规则文件整理能力 MCP 服务器(stdio JSON-RPC)。
+// Command daedalus-organize is the rule-driven file organization capability MCP
+// server (stdio JSON-RPC).
 //
-// 提供 3 个工具:
-//   - organize_plan(只读,无副作用):按 rule 分类 source_dir 下文件,产出
-//     moves / conflicts 列表 + confirm_token(15 分钟过期,单次有效);
-//   - organize_preview(只读,不消费 token):按 conflict_strategy 解析冲突,
-//     给出最终 moves 与估算字节数;
-//   - organize_apply(写型):校验 confirm_token,经 daedalus-tx 的 organize.move
-//     适配器(begin→propose→apply)做事务性 os.Rename;写盘前经
-//     pathguard.ValidateWritePath 二档校验,失败 fail-closed 拒执行。
+// It exposes 3 tools:
+//   - organize_plan (read-only, no side effects): classify files under
+//     source_dir by rule, producing moves / conflicts lists + confirm_token
+//     (expires in 15 minutes, single use);
+//   - organize_preview (read-only, consumes no token): resolve conflicts by
+//     conflict_strategy and return final moves with estimated bytes;
+//   - organize_apply (mutating): verify confirm_token and run transactional
+//     os.Rename through daedalus-tx's organize.move adapter
+//     (begin→propose→apply); before writing, the second-tier
+//     pathguard.ValidateWritePath check applies and failure fails closed.
 //
-// 写型工具的 confirm_token 来自 daedalus-sdk/confirmation 通用契约(plan
-// "framework 缺口落地")。白名单启动时从 shared/policy.toml 读取并把
-// [fs].allowed_dirs 注入 pathguard:缺失/损坏一律 fail-closed 拒启(回退
-// Default 需 DAEDALUS_POLICY_MODE=development 显式 opt-in)。长扫描经 MCP
-// notifications/progress 上报进度,不打印日志以免污染 JSON-RPC 数据流。
+// The mutating tool's confirm_token comes from the generic
+// daedalus-sdk/confirmation contract. At startup the allowlist is read from
+// shared/policy.toml and [fs].allowed_dirs is injected into pathguard: missing
+// or corrupt policy fails closed and refuses to start (falling back to Default
+// requires explicit DAEDALUS_POLICY_MODE=development). Long scans report
+// progress via MCP notifications/progress instead of printing logs that would
+// pollute the JSON-RPC stream.
 package main
 
 import (
@@ -42,7 +47,7 @@ import (
 
 const serverName = "daedalus-organize"
 
-// txBinary 是 daedalus-tx CLI 的镜像安装路径(direct argv spawn, 不用 shell)。
+// txBinary is the image's install path for the daedalus-tx CLI (direct argv spawn, no shell).
 const txBinary = "/usr/local/bin/daedalus-tx"
 
 const (
@@ -63,25 +68,25 @@ const (
 	progressStep = 50
 )
 
-// MCP go-sdk v1.8.0 的 ToolAnnotations.DestructiveHint / OpenWorldHint 字段
-// 类型为 *bool,SDK 未导出取址助手,按实证形态声明包级哨兵变量后取址
-// (直接写 plain false 字面量无法通过编译)。
+// In MCP go-sdk v1.8.0 ToolAnnotations.DestructiveHint / OpenWorldHint are
+// *bool and the SDK exports no address-of helper, so package-level sentinel
+// vars are declared and their addresses taken (plain false literals do not compile).
 var nonDestructive = false
 var isDestructive = true
 var closedWorld = false
 
 type (
-	// OrganizePlanInput 是 organize_plan 的入参(只读,会生成 confirm_token)。
+	// OrganizePlanInput is the input of organize_plan (read-only, generates confirm_token).
 	OrganizePlanInput struct {
 		SourceDir string `json:"source_dir" jsonschema:"Absolute path of the directory to scan; must be within allowed directories."`
 		Rule      string `json:"rule" jsonschema:"Classification rule: by_type, by_date, by_size, by_ext."`
 	}
-	// OrganizePreviewInput 是 organize_preview 的入参(只读,不消费 token)。
+	// OrganizePreviewInput is the input of organize_preview (read-only, consumes no token).
 	OrganizePreviewInput struct {
 		PlanID           string `json:"plan_id" jsonschema:"Plan ID returned by organize_plan."`
 		ConflictStrategy string `json:"conflict_strategy" jsonschema:"rename, skip, or abort."`
 	}
-	// OrganizeApplyInput 是 organize_apply 的入参(写型,需 confirm_token + tx)。
+	// OrganizeApplyInput is the input of organize_apply (mutating, needs confirm_token + tx).
 	OrganizeApplyInput struct {
 		PlanID           string `json:"plan_id" jsonschema:"Plan ID returned by organize_plan."`
 		ConfirmToken     string `json:"confirm_token" jsonschema:"Single-use confirmation token issued by organize_plan."`
@@ -128,9 +133,11 @@ type applyResult struct {
 	TotalMovedBytes int64  `json:"total_moved_bytes"`
 }
 
-// planStore 是 plan 阶段的内存仓库:RWMutex 保护 map,apply 阶段按 plan_id
-// 取回 plan 并删除(preview 不消费,允许多次预览)。单进程内有效,跨进程无效
-// (符合 in-memory 单次性约定,与 confirmation token 互补)。
+// planStore is the in-memory store for the plan phase: RWMutex guards the map,
+// apply retrieves the plan by plan_id and deletes it (preview consumes nothing
+// and may run repeatedly). Valid within one process, not across processes
+// (matches the in-memory one-shot convention and complements the confirmation
+// token).
 type planStore struct {
 	mu    sync.RWMutex
 	plans map[string]*storedPlan
@@ -141,8 +148,8 @@ type storedPlan struct {
 	Rule      string
 	Moves     []moveEntry
 	Conflicts []conflictEntry
-	TargetMap map[string]int // to → 出现次数(用于 plan 内去重)
-	FinalMap  map[string]int // 上一轮 preview 的 final to(用于 preview 期间避免反复重算)
+	TargetMap map[string]int // to → occurrence count (for dedup within a plan)
+	FinalMap  map[string]int // previous preview's final to (avoid recomputing during preview)
 }
 
 var plans = &planStore{plans: make(map[string]*storedPlan)}
@@ -180,9 +187,10 @@ func main() {
 	}
 }
 
-// applyPolicy 加载策略并把 [fs].allowed_dirs 注入 pathguard 包级白名单。
-// organize 没有自己的 [write] 节,完全复用 fs 写白名单;policy.LoadOrDefault
-// 缺失默认 fail-closed,仅 development opt-in 才回退 Default()。
+// applyPolicy loads policy and injects [fs].allowed_dirs into pathguard's
+// package-level allowlist. organize has no [write] section of its own and fully
+// reuses the fs write allowlist; policy.LoadOrDefault defaults missing policy to
+// fail-closed, and only development opt-in falls back to Default().
 func applyPolicy() error {
 	p, err := policy.LoadOrDefault()
 	if err != nil {
@@ -239,8 +247,9 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// organizePlan 扫描 source_dir 并按 rule 分类,生成 plan + confirm_token。
-// 不消费 token(token 仅在 apply 时消费),允许任意次 preview。
+// organizePlan scans source_dir and classifies files by rule, producing a plan
+// + confirm_token. It consumes no token (tokens are consumed only at apply),
+// allowing any number of previews.
 func organizePlan(ctx context.Context, req *mcp.CallToolRequest, in OrganizePlanInput) (*mcp.CallToolResult, any, error) {
 	if in.SourceDir == "" {
 		recordAudit("organize_plan", "denied", map[string]any{}, errors.New("source_dir required"))
@@ -286,7 +295,7 @@ func organizePlan(ctx context.Context, req *mcp.CallToolRequest, in OrganizePlan
 	return jsonResult(out), nil, nil
 }
 
-// organizePreview 解析冲突,生成 final_moves;不消费 token,plan 继续存在。
+// organizePreview resolves conflicts and produces final_moves; consumes no token and the plan stays alive.
 func organizePreview(_ context.Context, _ *mcp.CallToolRequest, in OrganizePreviewInput) (*mcp.CallToolResult, any, error) {
 	if in.PlanID == "" {
 		recordAudit("organize_preview", "denied", map[string]any{}, errors.New("plan_id required"))
@@ -328,8 +337,9 @@ func organizePreview(_ context.Context, _ *mcp.CallToolRequest, in OrganizePrevi
 	return jsonResult(out), nil, nil
 }
 
-// organizeApply 三段流程:1) VerifyConfirmToken 校验并消费;2) 写二档校验
-// 全部 from 路径;3) spawn daedalus-tx begin→propose→apply 直 argv 序列。
+// organizeApply has three stages: 1) VerifyConfirmToken verifies and consumes;
+// 2) write second-tier check on all from paths; 3) spawn daedalus-tx
+// begin→propose→apply via direct argv.
 func organizeApply(ctx context.Context, _ *mcp.CallToolRequest, in OrganizeApplyInput) (*mcp.CallToolResult, any, error) {
 	if in.PlanID == "" || in.ConfirmToken == "" {
 		recordAudit("organize_apply", "denied", map[string]any{}, errors.New("plan_id and confirm_token required"))
@@ -340,16 +350,17 @@ func organizeApply(ctx context.Context, _ *mcp.CallToolRequest, in OrganizeApply
 		return toolError(fmt.Errorf("conflict_strategy 必须为 rename/skip/abort 之一,实得 %q", in.ConflictStrategy)), nil, nil
 	}
 
-	// 1. confirm_token 校验(成功即消费)。
+	// 1. confirm_token verification (consumed on success).
 	tok := confirmation.ConfirmToken{Token: in.ConfirmToken, SubjectID: in.PlanID}
 	if err := confirmation.VerifyConfirmToken(in.PlanID, tok); err != nil {
 		recordAudit("organize_apply", "denied", map[string]any{"plan_id": in.PlanID}, err)
 		return toolError(fmt.Errorf("confirm_token 校验失败: %w", err)), nil, nil
 	}
 
-	// plan 在 token 校验后再取:token 通过后 plan 必须仍存在(消费与读取在
-	// 同一进程内,无并发竞争;但 plan_id 校验后才取,避免 token 失败时泄漏
-	// plan 存在性)。
+	// Fetch the plan only after token verification: once the token passes the
+	// plan must still exist (consumption and read happen in the same process, no
+	// concurrency race; but fetching after plan_id verification avoids leaking
+	// plan existence when the token fails).
 	plan, ok := plans.get(in.PlanID)
 	if !ok {
 		recordAudit("organize_apply", "error", map[string]any{"plan_id": in.PlanID}, errors.New("plan missing after token verify"))
@@ -369,9 +380,11 @@ func organizeApply(ctx context.Context, _ *mcp.CallToolRequest, in OrganizeApply
 		return jsonResult(out), nil, nil
 	}
 
-	// 2. 写二档校验:对每个 from 路径(已存在的源文件)走 pathguard.ValidateWritePath。
-	// to 路径(目标)在 plan 阶段已保证落在 source_dir 子树下,source_dir 本身
-	// 在白名单内;适配器侧仍会重校验 destination parent,实现纵深防御。
+	// 2. Write second-tier check: run pathguard.ValidateWritePath on each from
+	// path (the existing source file). The to path (destination) was already
+	// guaranteed under source_dir's subtree in the plan phase, and source_dir
+	// itself is in the allowlist; the adapter still re-validates the destination
+	// parent as defense in depth.
 	fromPaths := make([]string, 0, len(final))
 	for _, m := range final {
 		if _, err := pathguard.ValidateWritePath(m.From); err != nil {
@@ -381,7 +394,7 @@ func organizeApply(ctx context.Context, _ *mcp.CallToolRequest, in OrganizeApply
 		fromPaths = append(fromPaths, m.From)
 	}
 
-	// 3. spawn daedalus-tx 子命令序列。
+	// 3. spawn daedalus-tx subcommand sequence.
 	txID, totalBytes, err := runOrganizeMoveTx(ctx, in.PlanID, final)
 	if err != nil {
 		recordAudit("organize_apply", "error", map[string]any{"plan_id": in.PlanID, "tx_error": err.Error()}, err)
@@ -392,11 +405,12 @@ func organizeApply(ctx context.Context, _ *mcp.CallToolRequest, in OrganizeApply
 	return jsonResult(out), nil, nil
 }
 
-// runOrganizeMoveTx 直 argv 序列化调用 daedalus-tx:begin → propose → apply。
-// 无 shell 包装(sh -c / bash -c 被红线禁用);任一步失败立即返错。
+// runOrganizeMoveTx invokes daedalus-tx with direct argv: begin → propose →
+// apply. No shell wrapper (sh -c / bash -c is a red-line ban); any failing step
+// returns an error immediately.
 func runOrganizeMoveTx(ctx context.Context, planID string, moves []moveEntry) (string, int64, error) {
-	// args JSON 只携带必要字段(from/to/size/rule),不携带路径白名单信息
-	// (适配器侧自行经 pathguard 重新校验)。
+	// The args JSON carries only required fields (from/to/size/rule), not
+	// allowlist info (the adapter re-validates through pathguard itself).
 	type txMove struct {
 		From string `json:"from"`
 		To   string `json:"to"`
@@ -443,8 +457,9 @@ func runOrganizeMoveTx(ctx context.Context, planID string, moves []moveEntry) (s
 	return txID, totalBytes, nil
 }
 
-// newPlanID 生成 16-hex 字符的 plan_id(与 tx-id 同形态,方便消费方复用
-// 同一形状校验);crypto/rand 出错时回退到时间戳拼纳秒。
+// newPlanID generates a 16-hex-char plan_id (same shape as tx-id, so consumers
+// can reuse the same shape check); if crypto/rand fails it falls back to the
+// timestamp in nanoseconds.
 func newPlanID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err == nil {
@@ -469,8 +484,8 @@ func isKnownStrategy(s string) bool {
 	return false
 }
 
-// reportProgress 经 MCP 协议级 notifications/progress 上报处理进度;req 或
-// req.Session 为 nil(直接单测调用)时静默跳过。
+// reportProgress reports progress via MCP protocol-level notifications/progress;
+// silently skipped when req or req.Session is nil (direct unit-test call).
 func reportProgress(ctx context.Context, req *mcp.CallToolRequest, token string, n int) {
 	if req == nil || req.Session == nil {
 		return

@@ -1,6 +1,7 @@
-// daedalus-pkg 的行为测试:内存内 MCP 往返断言 tools/list 的
-// 名称/描述/schema/注解与 py 版一致,并端到端验证注入式命令执行下
-// 的包名注入拒绝、回退链与 JSON 文本序列化。
+// Behavior tests for daedalus-pkg: in-memory MCP round trips assert tools/list
+// names/descriptions/schema/annotations match the py version, and end-to-end
+// verify package-name injection rejection, the fallback chain and JSON text
+// serialization under injected command execution.
 package main
 
 import (
@@ -21,8 +22,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pkgquery"
 )
 
-// TestMain 把审计链指向临时文件:测试直接驱动工具处理器,不指定落点会
-// 尝试写默认 /var/log 并产生无关警告噪声。
+// TestMain points the audit chain at a temp file: tests drive tool handlers
+// directly, and without a path they would try to write the default /var/log and
+// produce unrelated warning noise.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-pkg-audit-main-*")
 	if err != nil {
@@ -35,7 +37,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeStep/scriptedRunner 提供与 internal 包测试同型的脚本化命令替身。
+// fakeStep/scriptedRunner provide a scripted command double like the internal package tests.
 type fakeStep struct {
 	stdout, stderr string
 	code           int
@@ -59,7 +61,7 @@ func (r *scriptedRunner) run(_ context.Context, name string, args []string) (str
 
 func (r *scriptedRunner) errOf(s fakeStep) error { return s.err }
 
-// connectSession 按 cmd/daedalus-smoke 实证形态建立内存内客户端/服务器会话。
+// connectSession builds an in-memory client/server session following the measured shape in cmd/daedalus-smoke.
 func connectSession(t *testing.T, svc *pkgquery.Service) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer(svc)
@@ -87,7 +89,7 @@ func connectSession(t *testing.T, svc *pkgquery.Service) (*mcp.ClientSession, co
 	return session, ctx
 }
 
-// callToolText 调用工具并返回 (结果, 首个文本块内容)。
+// callToolText calls a tool and returns (result, first text block content).
 func callToolText(t *testing.T, session *mcp.ClientSession, ctx context.Context, tool string, args any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -104,8 +106,9 @@ func callToolText(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	return res, text.Text
 }
 
-// TestToolsList_MatchesPySpec 断言两个工具的名称、描述、schema 与注解
-// 与 pkg_server.py 逐字一致(名称=函数名,描述=docstring,default="*")。
+// TestToolsList_MatchesPySpec asserts both tools' names, descriptions, schema
+// and annotations match pkg_server.py verbatim (name=function name,
+// description=docstring, default="*").
 func TestToolsList_MatchesPySpec(t *testing.T) {
 	session, ctx := connectSession(t, pkgquery.NewService(nil))
 	res, err := session.ListTools(ctx, nil)
@@ -159,11 +162,11 @@ func TestToolsList_MatchesPySpec(t *testing.T) {
 	if pat["type"] != "string" {
 		t.Errorf("pattern type = %v, want string", pat["type"])
 	}
-	// py:72 默认参数 pattern="*" 必须出现在 schema default。
+	// The py default argument pattern="*" must appear in the schema default.
 	if pat["default"] != "*" {
 		t.Errorf("pattern default = %v, want %q", pat["default"], "*")
 	}
-	// 描述含 py docstring 的关键中文句(全量对照见证据文件对照表)。
+	// Description must contain key Chinese sentences from the py docstring.
 	if !strings.Contains(byName["dnf_list_installed"].Description, "列出匹配模式的已安装软件包（只读）。") {
 		t.Errorf("dnf_list_installed 描述漂移: %q", byName["dnf_list_installed"].Description)
 	}
@@ -172,7 +175,7 @@ func TestToolsList_MatchesPySpec(t *testing.T) {
 	}
 }
 
-// schemaStrings 提取 schema map 里的字符串数组字段(如 required)。
+// schemaStrings extracts the string-array field (such as required) from a schema map.
 func schemaStrings(schema map[string]any, key string) []string {
 	raw, ok := schema[key].([]any)
 	if !ok {
@@ -188,7 +191,7 @@ func schemaStrings(schema map[string]any, key string) []string {
 	return out
 }
 
-// TestDnfQuery_EndToEnd_FallbackChain 端到端验证 rpm 未命中 → dnf 回退。
+// TestDnfQuery_EndToEnd_FallbackChain end-to-end verifies rpm miss → dnf fallback.
 func TestDnfQuery_EndToEnd_FallbackChain(t *testing.T) {
 	r := &scriptedRunner{steps: []fakeStep{
 		{code: 1, stderr: "package bash-doc not installed"},
@@ -208,8 +211,9 @@ func TestDnfQuery_EndToEnd_FallbackChain(t *testing.T) {
 	}
 }
 
-// TestMalformedInput_Rejections 对抗性输入:注入包名、空参数、类型错乱
-// 全部以 isError 拦截,且不得触碰任何外部命令。
+// TestMalformedInput_Rejections: adversarial input (injected package name,
+// empty argument, wrong type) is all blocked as isError and must not touch any
+// external command.
 func TestMalformedInput_Rejections(t *testing.T) {
 	r := &scriptedRunner{steps: []fakeStep{{stdout: "should never run", code: 0}}}
 	session, ctx := connectSession(t, pkgquery.NewService(r.run))
@@ -221,7 +225,7 @@ func TestMalformedInput_Rejections(t *testing.T) {
 		{"dnf_query", `{"name":""}`, "Package name/pattern cannot be empty."},
 		{"dnf_list_installed", `{"pattern":"$(curl evil)"}`, "Invalid package name or pattern: $(curl evil)"},
 		{"dnf_list_installed", `{"pattern":"   "}`, "Package name/pattern cannot be empty."},
-		{"dnf_query", `{}`, "name"}, // required 缺失由 schema 层拦截
+		{"dnf_query", `{}`, "name"}, // missing required is blocked by the schema layer
 	}
 	for _, tc := range cases {
 		var args map[string]any
@@ -245,7 +249,7 @@ func TestMalformedInput_Rejections(t *testing.T) {
 	}
 }
 
-// TestDnfQuery_NonStringArgRejected 深嵌套/类型错乱的 name(对象)被 schema 拦截。
+// TestDnfQuery_NonStringArgRejected: a deeply nested/wrong-typed name (object) is blocked by the schema.
 func TestDnfQuery_NonStringArgRejected(t *testing.T) {
 	r := &scriptedRunner{steps: []fakeStep{{}}}
 	session, ctx := connectSession(t, pkgquery.NewService(r.run))
@@ -255,12 +259,13 @@ func TestDnfQuery_NonStringArgRejected(t *testing.T) {
 	}
 }
 
-// TestDnfListInstalled_JSONTextShape 断言列表结果以 indent=2 JSON 文本呈现
-// (对应 FastMCP 对非字符串返回值 json.dumps(..., indent=2))。
+// TestDnfListInstalled_JSONTextShape asserts the list result is rendered as
+// indent=2 JSON text (matching FastMCP's json.dumps(..., indent=2) for
+// non-string return values).
 func TestDnfListInstalled_JSONTextShape(t *testing.T) {
 	r := &scriptedRunner{steps: []fakeStep{{stdout: "zsh-1\nbash-2\n", code: 0}}}
 	session, ctx := connectSession(t, pkgquery.NewService(r.run))
-	res, text := callToolText(t, session, ctx, "dnf_list_installed", nil) // 未提供 pattern → 默认 "*"
+	res, text := callToolText(t, session, ctx, "dnf_list_installed", nil) // pattern not provided → default "*"
 	if res.IsError {
 		t.Fatalf("调用失败: %s", text)
 	}
@@ -272,8 +277,8 @@ func TestDnfListInstalled_JSONTextShape(t *testing.T) {
 	}
 }
 
-// TestDnfListInstalled_SpawnErrorSingleElement 无 rpm 的宿主上错误以
-// 单元素列表返回(py:102 形态),而非 MCP 异常。
+// TestDnfListInstalled_SpawnErrorSingleElement: on a host without rpm the error
+// returns as a single-element list as the py version does, not an MCP exception.
 func TestDnfListInstalled_SpawnErrorSingleElement(t *testing.T) {
 	r := &scriptedRunner{steps: []fakeStep{{err: errors.New(`exec: "rpm": executable file not found in $PATH`)}}}
 	session, ctx := connectSession(t, pkgquery.NewService(r.run))

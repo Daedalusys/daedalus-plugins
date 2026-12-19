@@ -1,17 +1,23 @@
 ---
-# daedalus-plugins 仓 release 流水线:各 sub-module(清单见 workflow 级 `env.CAPS`)构建 + 打 *.plugin.zip 上传 GitHub release。
-# 跨仓 release 流程(镜像出口 / plugin-pack 配方)单一事实源见 AGENTS.md「跨仓 release 流程」段。
+# daedalus-plugins repo release pipeline: build each sub-module (list in
+# workflow-level `env.CAPS`) and upload *.plugin.zip to a GitHub release.
+# For the cross-repo release flow (image exit / plugin-pack recipe) see the
+# single source of truth in AGENTS.md's cross-repo release section.
 #
-# 触发:推送 v* tag(正式发版)或 workflow_dispatch(手动,需填 tag input)。
+# Triggers: push a v* tag (formal release) or workflow_dispatch (manual,
+# requires the tag input).
 #
-# 跨仓依赖:
-#   - daedalus-sdk 检出到 workspace 子目录 daedalus-sdk(GH Actions 不允许 checkout
-#     逃出 GITHUB_WORKSPACE);各 sub-module go.mod 的 `replace => ../daedalus-sdk`
-#     相对链解析到该目录,同 test.yml;
-#   - daedalus-plugin-pack 打包器在 daedalus-core 仓,plugins 仓没有——checkout
-#     daedalus-core 到 workspace 子目录构建该二进制。它决定 zip 内的 manifest
-#     规范化与逐条目 checksums,故**钉具体 commit**(env.PACKER_CORE_SHA),
-#     不跟默认分支:浮动它会让同一 tag 的 zip 字节不可复现。
+# Cross-repo dependencies:
+#   - daedalus-sdk is checked out into workspace subdirectory daedalus-sdk (GH
+#     Actions does not allow checkout to escape GITHUB_WORKSPACE); each
+#     sub-module go.mod's `replace => ../daedalus-sdk` relative chain resolves
+#     to that directory, same as test.yml;
+#   - the daedalus-plugin-pack packer lives in daedalus-core, not in the plugins
+#     repo — check out daedalus-core into a workspace subdirectory to build that
+#     binary. It decides manifest canonicalization and per-entry checksums
+#     inside the zip, so pin a specific commit (env.PACKER_CORE_SHA) rather than
+#     following the default branch: floating it makes the same tag's zip bytes
+#     irreproducible.
 name: Plugins Release
 on:
   push:
@@ -24,28 +30,31 @@ on:
         required: false
         default: ''
 
-# 并发:同一 ref 同一 workflow 同时只跑一个;新 push 自动取消旧 run。
+# Concurrency: one run per workflow per ref at a time; a new push cancels the old run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 
-# 需要 contents:write 创建 release + 上传资产。
+# Needs contents:write to create releases + upload assets.
 permissions:
   contents: write
 
-# cap 清单唯一事实源:build/test 与 i18n 两步共用,避免两处各写一份而漂移。
+# Single source of truth for the cap list: shared by build/test and i18n so they cannot drift.
 env:
   CAPS: "fs shell pkg sysinfo service blueprint dupe diskclean organize trace proc osstate snapshot tx"
-  # 14 个 cap 共同 require 的 SDK 版本(唯一事实源);checkout 与校验都读它。
+  # SDK version required by all 14 caps (single source of truth); checkout and verification both read it.
   SDK_VERSION: "0.5.1"
-  # 打包器钉 core 的**具体 commit**(不钉分支/不钉 tag):它决定 zip 内的 manifest
-  # 规范化与逐条目 checksums,浮动它会让同一 tag 的 zip 字节不可复现。
-  # 抬它 = 改这一行 + 重新发版(刻意的一次跨仓变更)。
-  # 该 SHA 必须含 cmd/daedalus-plugin-pack —— 下方 checkout 带 ref,查不到即当场失败。
+  # Pin the packer to a **specific commit** of core (not a branch, not a tag):
+  # it decides manifest canonicalization and per-entry checksums inside the zip,
+  # and floating it makes the same tag's zip bytes irreproducible. Bumping it =
+  # change this line + release again (a deliberate cross-repo change). This SHA
+  # must contain cmd/daedalus-plugin-pack — the checkout below passes ref and
+  # fails immediately if absent.
   PACKER_CORE_SHA: "2f97dececc66d815d1c9721a49c3ee10c8bc02d5"
-  # Go 工具链钉精确版本(= 各 sub-module go.mod 的 `go 1.26.0` 指令):
-  # 浮动 patch 会让同一 tag 重建出的二进制(进 zip)字节不同。setup-go 设
-  # GOTOOLCHAIN=local,故任何模块的 go 指令高于它都会当场失败(见版本门禁)。
+  # Go toolchain pinned to an exact version (= each sub-module go.mod's
+  # `go 1.26.0` directive): a floating patch makes binaries (in the zip) rebuilt
+  # from the same tag differ in bytes. setup-go sets GOTOOLCHAIN=local, so any
+  # module whose go directive is higher fails immediately (see the version gate).
   GO_VERSION: "1.26.0"
 
 jobs:
@@ -56,9 +65,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # 不把 GITHUB_TOKEN 持久化进 .git/config:发布步骤用 GH_TOKEN 环境变量
-          # 取凭据(见下方 Create or update GitHub release 步),不读 .git/config
-          # 的 http.extraheader。本文件其余 checkout 同此。
+          # Do not persist GITHUB_TOKEN into .git/config: the release step uses
+          # the GH_TOKEN env var for credentials (see the Create or update GitHub
+          # release step below), not .git/config http.extraheader. Same for every
+          # other checkout in this file.
           persist-credentials: false
       - name: Checkout daedalus-sdk (sibling, pinned tag)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,8 +79,9 @@ jobs:
           ref: v${{ env.SDK_VERSION }}
 
       - name: SDK 版本一致性门禁
-        # 发布前必过:14 个 cap 的 go.mod 与 checkout 的 tag 必须是同一个版本。
-        # 否则「本 release 的 zip 是 v<SDK_VERSION> 构建的」这句话无法回查。
+        # Must pass before release: all 14 caps' go.mod and the checked-out tag
+        # must be the same version. Otherwise the claim "this release's zip was
+        # built from v<SDK_VERSION>" cannot be traced back.
         shell: bash
         run: |
           bad=0
@@ -84,10 +95,12 @@ jobs:
           [ "$bad" -eq 0 ] && echo "OK: $CAPS 全部 require SDK v$SDK_VERSION"
 
       - name: Checkout daedalus-core (sibling, for daedalus-plugin-pack, pinned commit)
-        # 打包器这条边钉在具体 commit(见 env.PACKER_CORE_SHA):它决定 zip 内的
-        # manifest 规范化与 checksums,跟默认分支会让同一 tag 的 zip 字节漂移。
-        # ref 指向不存在的 SHA 时 checkout 当场失败 —— 这就是 pin 的自校验,
-        # 且它发生在任何发布步骤之前,不会先产出半份资产。
+        # This packer edge is pinned to a specific commit (see
+        # env.PACKER_CORE_SHA): it decides manifest canonicalization and
+        # checksums inside the zip, and following the default branch would let
+        # the same tag's zip bytes drift. checkout fails immediately when ref
+        # points at a nonexistent SHA — that is the pin's self-check, and it
+        # happens before any release step, so no partial asset is produced first.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -96,21 +109,27 @@ jobs:
           ref: ${{ env.PACKER_CORE_SHA }}
 
       - name: Set Up Go Toolchain
-        # 各 sub-module 与 core 的 go.mod pins `go 1.26.0`;runner image 可能更老,显式 pin。
-        # setup-go 会设 GOTOOLCHAIN=local,所以这里的版本必须 >= 被构建模块的 go 指令。
-        # 钉精确版本而非 1.26.x:浮动 patch 会让同一 tag 重建出的二进制(进 zip)字节不同。
+        # Each sub-module and core go.mod pin `go 1.26.0`; the runner image may
+        # be older, so pin explicitly. setup-go sets GOTOOLCHAIN=local, so this
+        # version must be >= the go directive of built modules. Pin an exact
+        # version rather than 1.26.x: a floating patch would make binaries (in
+        # the zip) rebuilt from the same tag differ in bytes.
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '${{ env.GO_VERSION }}'
-          # 本 workflow 只由 tag push / workflow_dispatch 触发,不接受 PR ——
-          # 缓存条目不会被 PR 分支写入,故保留 cache(发布腿提速)。
+          # This workflow is only triggered by tag push / workflow_dispatch,
+          # never PRs — cache entries are not written by PR branches, so keep
+          # cache enabled (release leg speedup).
           cache: true
 
       - name: Go 工具链版本门禁
-        # GOTOOLCHAIN=local 下工具链不会自动升级:某个模块的 go 指令高于钉死的
-        # 版本时,要么编译炸、要么静默用别的工具链 —— 两种都让「这个 zip 是用哪版
-        # Go 构建的」无法回查。这里显式判:各模块 go 指令 ≤ GO_VERSION,且实际
-        # go 版本 == GO_VERSION(装错版本当场红,而不是等字节漂移)。
+        # With GOTOOLCHAIN=local the toolchain does not auto-upgrade: if a
+        # module's go directive is higher than the pinned version, it either
+        # fails to compile or silently uses another toolchain — both make "which
+        # Go version built this zip" untraceable. Assert explicitly here: each
+        # module's go directive ≤ GO_VERSION, and actual go version ==
+        # GO_VERSION (a wrong install turns red immediately rather than waiting
+        # for byte drift).
         shell: bash
         run: |
           set -euo pipefail
@@ -139,45 +158,56 @@ jobs:
           echo "OK: 工具链 go$GO_VERSION,各模块 go 指令均不高于它"
 
       - name: Build daedalus-plugin-pack (from daedalus-core)
-        # 只构建打包器一个二进制(不构建 core 其余 cmd);-h 冒烟确认可执行。
-        # 路径注意:checkout 的 path 是相对 GITHUB_WORKSPACE 的子目录,故 core
-        # 在 daedalus-core/ 而非 ../daedalus-core 平级目录,须用子目录相对路径;
-        # core 自身 go.mod 的 `replace => ../daedalus-sdk` 从该子目录出发解析到
-        # 上方 SDK 检出。
-        # -trimpath -buildvcs=false 与插件构建用同一套 flags:检出目录路径与
-        # vcs.revision/vcs.modified 都不能进二进制,否则同一输入两次构建字节不同。
+        # Build only the packer binary (not the rest of core's cmd); -h smoke
+        # confirms it is executable. Path note: the checkout path is a
+        # subdirectory relative to GITHUB_WORKSPACE, so core lives at
+        # daedalus-core/ rather than a sibling ../daedalus-core, and must use a
+        # subdirectory-relative path; core's own go.mod `replace =>
+        # ../daedalus-sdk` resolves upward from that subdirectory to the SDK
+        # checkout. -trimpath -buildvcs=false use the same flags as the plugin
+        # build: checkout directory paths and vcs.revision/vcs.modified must not
+        # enter the binary, or the same input builds different bytes twice.
         shell: bash
         run: |
           (cd daedalus-core && go build -trimpath -buildvcs=false -o bin/daedalus-plugin-pack ./cmd/daedalus-plugin-pack)
           daedalus-core/bin/daedalus-plugin-pack -h >/dev/null && echo "pack binary OK"
 
       - name: Materialize blueprint embed data (//go:embed 源)
-        # blueprint/cmd/daedalus-blueprint/blueprints/ 是 //go:embed 目标但为
-        # gitignored 构建产物,全新 checkout 无此目录 → go build 报
-        # "no matching files found";故从事实源 blueprint/blueprints/ rsync 出来。
+        # blueprint/cmd/daedalus-blueprint/blueprints/ is the //go:embed target
+        # but is a gitignored build artifact absent from a fresh checkout → go
+        # build fails with "no matching files found"; rsync it from the source
+        # of truth blueprint/blueprints/.
         shell: bash
         run: |
           mkdir -p blueprint/cmd/daedalus-blueprint/blueprints
           rsync -a --delete blueprint/blueprints/ blueprint/cmd/daedalus-blueprint/blueprints/
 
       - name: Build plugins & pack zips
-        # 每个 sub-module 独立 go build(monorepo 无共享 go.mod);zip 打到暂存
-        # 目录(不在插件源目录内——若 -out 落在 -in 目录里,重跑时旧 zip 会被
-        # 打进新 zip,zip-in-zip 递归膨胀)。
-        # 打包源走"暂存目录"而非插件源目录:暂存只放 daedalus.plugin.json +
-        # bin/<exe>(文件名取自 manifest 的 executable)。直接 -in "$cap" 会把 cmd/*.go + go.mod + go.sum +
-        # testdata 全打进 zip,解包进镜像树安装态后泄漏源码进 /opt,违反零残留
-        # 断言。blueprint 的 blueprints/ 已 //go:embed 进二进制,同样不入 zip。
-        # -trimpath -buildvcs=false 与打包器构建同套 flags:workflow 会 rsync
-        # blueprint 嵌入数据 → 工作树天然脏 → vcs.modified 会随环境变;路径也
-        # 会带上检出目录 —— 两者都必须挡在二进制之外,zip 字节才可复现。
+        # Each sub-module builds independently (monorepo has no shared go.mod);
+        # zips are written to a staging directory (not inside the plugin source
+        # directory — if -out lands in the -in directory, reruns pack old zips
+        # into the new zip, causing zip-in-zip recursive bloat). Packaging source
+        # is a staging directory rather than the plugin source directory:
+        # staging holds only daedalus.plugin.json + bin/<exe> (filename from
+        # manifest executable). Directly -in "$cap" would pack cmd/*.go + go.mod
+        # + go.sum + testdata into the zip, leaking source into /opt after
+        # unpacking into the image tree's install state, violating the
+        # zero-leftover assertion. blueprint's blueprints/ is already //go:embed
+        # into the binary and likewise does not enter the zip. -trimpath
+        # -buildvcs=false use the same flags as the packer build: the workflow
+        # rsyncs blueprint embedded data → working tree is naturally dirty →
+        # vcs.modified varies by environment; path also carries the checkout
+        # directory — both must stay out of the binary for zip bytes to be
+        # reproducible.
         shell: bash
         run: |
           mkdir -p /tmp/release-zips
           for cap in $CAPS; do
             echo "== $cap =="
-            # 产物名取 manifest 的 executable 字段,不按 cap 名硬拼:daedalus.tx 的
-            # 二进制刻意叫 daedalus-tx-mcp(与 core 的 daedalus-tx CLI 同名会互相覆盖)。
+            # Artifact name comes from the manifest executable field, not
+            # hardcoded from the cap name: the daedalus.tx binary is deliberately
+            # named daedalus-tx-mcp (same name as core's daedalus-tx CLI would
+            # overwrite each other).
             exe="$(sed -n 's/.*"executable"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cap/daedalus.plugin.json" | head -n 1)"
             case "$exe" in
               bin/*) ;;
@@ -192,30 +222,35 @@ jobs:
             chmod 0755 "$stage/$exe"
             daedalus-core/bin/daedalus-plugin-pack -in "$stage" -out "/tmp/release-zips/daedalus.$cap.plugin.zip"
           done
-          # sha256 清单与 zip 同批生成、同批上传:生成点与上传点必须是同一份文件,
-          # 各算一次就会出现「清单与资产对不上」,门禁形同虚设。
+          # sha256 manifest and zips are generated in the same batch and
+          # uploaded in the same batch: generation and upload points must be the
+          # same file; computing separately would leave "manifest and assets
+          # disagree" and the gate becomes meaningless.
           (cd /tmp/release-zips && sha256sum *.plugin.zip > SHA256SUMS.txt)
           cat /tmp/release-zips/SHA256SUMS.txt
           ls -la /tmp/release-zips/
 
       - name: 构建链确定性自检(同一输入两次构建 + 两次打包 → 字节必须一致)
-        # 在这一次 run 内证明「构建链没有不确定输入」:同一份源码两次构建出的
-        # 二进制必须同字节,打包器对同一输入两次必须产出同字节,重建后再打也
-        # 必须同字节。任一环节漂移 → 当场红,而不是等下游发现 zip 变了。
+        # Prove within this one run that "the build chain has no
+        # nondeterministic input": the same source built twice must yield
+        # identical binary bytes, the packer on the same input twice must
+        # produce identical bytes, and rebuilding then packing must also be
+        # identical. Any drift turns red on the spot rather than waiting for
+        # downstream to notice the zip changed.
         shell: bash
         run: |
           set -euo pipefail
           stage=/tmp/repro-stage
           rm -rf "$stage" /tmp/repro-zips
           mkdir -p "$stage/bin" /tmp/repro-zips
-          # (1) 同一份已构建输入打两次包 → 打包器必须确定性
+          # (1) Pack the same already-built input twice → the packer must be deterministic
           cp -f fs/daedalus.plugin.json "$stage/daedalus.plugin.json"
           cp -f fs/bin/daedalus-fs "$stage/bin/daedalus-fs"
           chmod 0755 "$stage/bin/daedalus-fs"
           for i in 1 2; do
             daedalus-core/bin/daedalus-plugin-pack -in "$stage" -out "/tmp/repro-zips/pack.$i.zip"
           done
-          # (2) 从源码重新构建一次 fs → 二进制字节必须一致 → 整条链确定性
+          # (2) Rebuild fs once from source → binary bytes must be identical → the whole chain is deterministic
           (cd fs && go build -trimpath -buildvcs=false -o /tmp/repro-fs-rebuild ./cmd/...)
           cmp -s fs/bin/daedalus-fs /tmp/repro-fs-rebuild || { echo "FAIL: 同一源码两次构建的二进制字节不同" >&2; exit 1; }
           rm -rf "$stage/bin" && mkdir -p "$stage/bin"
@@ -230,15 +265,18 @@ jobs:
           echo "OK: 构建链确定性自检通过 sha256=$a"
 
       - name: Create or update GitHub release
-        # release 已存在时(重跑)只上传资产(--clobber 覆盖),不存在时创建。
-        # tag 来源:push v* → 自动取 tag;workflow_dispatch → 必须填 tag input。
+        # When the release already exists (rerun), only upload assets
+        # (--clobber overwrites); otherwise create it. Tag source: push v* →
+        # take tag automatically; workflow_dispatch → must fill tag input.
         env:
           GH_TOKEN: ${{ github.token }}
-          # workflow 表达式必须先经 env 中转入 shell,不得直接内插进 run 脚本体:
-          # dispatch 的 tag input 是调用方可控值,内插等于给它执行任意命令的机会。
+          # Workflow expressions must be passed through env into the shell,
+          # never interpolated directly into the run script: dispatch's tag
+          # input is caller-controlled, and interpolation would give it a chance
+          # to execute arbitrary commands.
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          # 构建输入回查信息:同样经 env 传入,不进 run 脚本体。
+          # Build-input traceability info: also passed via env, not into the run script.
           PACKER_SHA: ${{ env.PACKER_CORE_SHA }}
           GO_VER: ${{ env.GO_VERSION }}
         shell: bash
@@ -248,13 +286,16 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          # tag 形态守门:只允许 vX.Y.Z(可带 -pre 后缀),挡住空白/换行/路径等 gh 参数注入形态。
+          # Tag shape gate: only vX.Y.Z (optional -pre suffix) allowed, blocking
+          # whitespace/newline/path and other gh argument-injection forms.
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "ERROR: tag 非法(应为 vX.Y.Z),got: [$TAG]" >&2
             exit 1
           fi
-          # 资产集合与清单必须一一对应(清单漏写一个 zip = 门禁形同虚设)。
-          # 判在上传之前:清单不完整就别发布,而不是发出去再报错。
+          # Asset set and manifest must correspond one-to-one (a missing zip in
+          # the manifest = gate is meaningless). Judge before upload: if the
+          # manifest is incomplete, do not publish rather than publishing and
+          # then erroring.
           want="$(ls /tmp/release-zips/*.plugin.zip | wc -l)"
           got="$(wc -l < /tmp/release-zips/SHA256SUMS.txt)"
           [ "$want" -eq "$got" ] || { echo "FAIL: SHA256SUMS 条目数 $got != zip 数 $want" >&2; exit 1; }
@@ -262,21 +303,26 @@ jobs:
             grep -qF "$(basename "$f")" /tmp/release-zips/SHA256SUMS.txt || { echo "FAIL: 清单缺 $(basename "$f")" >&2; exit 1; }
           done
           echo "OK: SHA256SUMS 覆盖全部 $want 个 zip"
-          # 说明文本由 env.CAPS 派生:新增 cap 只改一处,不硬编码数量与名单。
+          # Release notes are derived from env.CAPS: adding a cap only changes
+          # one place, no hardcoded count or list.
           NOTES="$(printf "%s 个能力插件 zip(%s)。daedalus-core 镜像构建经 scripts/fetch-plugins.sh 解包本 release 的全部 *.plugin.zip 进 /opt/daedalus/plugins —— 解包哪些由本 release 的资产集决定;镜像侧允许集合另由 daedalus-core 的 files/scripts/76-daedalus-plugin-gen.sh 里的 CAPS 把关。\n" "$(echo "$CAPS" | wc -w)" "$CAPS")"
-          # 回查段:打包器的 commit 与 Go 版本必须落在 notes,否则「这个 zip 是谁
-          # 打的、字节为什么可能变」无从查起(SDK 那条边已按同样方式记录)。
+          # Traceability section: the packer's commit and Go version must land
+          # in notes, otherwise "who packed this zip and why bytes might differ"
+          # cannot be investigated (the SDK edge is recorded in the same way).
           NOTES="$NOTES$(printf '构建可核对信息:packer_core_sha=%s go=%s;各 zip 的 sha256 见同 release 的 SHA256SUMS.txt。\n' "$PACKER_SHA" "$GO_VER")"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" /tmp/release-zips/*.plugin.zip /tmp/release-zips/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
-            # --target "$GITHUB_SHA":dispatch 创建的 release/tag 默认落**默认分支**
-            # HEAD;显式指向本次 run 的实际 commit,保证 tag 落点与构建产物源码一致。
+            # --target "$GITHUB_SHA": a dispatch-created release/tag defaults to
+            # **default branch** HEAD; explicitly point at this run's actual
+            # commit so the tag anchor matches the built source.
             gh release create "$TAG" /tmp/release-zips/*.plugin.zip /tmp/release-zips/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "daedalus-plugins $TAG"
           fi
-          # 已存在的 release 重跑时也必须刷新说明(上面的 create 分支不会走到);
-          # 不刷新就会像 v0.2.1 那样:资产已是全部能力件、页面却停在写死旧数量的文案。
+          # An existing release rerun must also refresh the notes (the create
+          # branch above is not taken); without refreshing it looks like v0.2.1:
+          # assets were already all capability plugins, yet the page stayed on
+          # hardcoded old-count copy.
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY"

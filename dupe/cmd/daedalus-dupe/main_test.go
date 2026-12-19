@@ -1,6 +1,8 @@
-// daedalus-dupe 的行为测试:直接驱动 scanLarge / scanDupes / applyPolicy 入口,
-// 用真实临时目录演练三种查重算法、top_n 截断、min_size 过滤、pathguard 拒绝、
-// ctx 取消与策略 fail-closed;另经内存内 MCP 握手固定 tools/list 注册形态。
+// Behavior tests for daedalus-dupe: directly drive the scanLarge / scanDupes /
+// applyPolicy entry points, exercising all three duplicate algorithms, top_n
+// truncation, min_size filtering, pathguard denials, ctx cancellation and
+// policy fail-closed against real temp directories; also pin the tools/list
+// registration shape through an in-memory MCP handshake.
 package main
 
 import (
@@ -24,8 +26,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// TestMain 把审计链指向临时文件,避免测试期直接驱动 handler 时
-// 向默认 /var/log 落点写出警告噪声,保证测试自洽。
+// TestMain points the audit chain at a temp file so directly driving handlers
+// in tests does not write warning noise to the default /var/log path; keeps
+// tests self-contained.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-dupe-audit-main-*")
 	if err != nil {
@@ -38,8 +41,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// connectSession 建立内存内客户端/服务器会话(镜像 fs 插件测试形态),
-// 并在测试结束校验服务器随连接关闭而优雅退出。
+// connectSession builds an in-memory client/server session (mirroring the fs
+// plugin tests) and verifies at test end that the server exits gracefully when
+// the connection closes.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -67,8 +71,9 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// TestToolsList_RegistersTwoReadOnlyTools 断言只注册 2 个只读工具,
-// 注解形态与 manifest 的 tools 列表一致;可选参数经 omitempty 推断为非必填。
+// TestToolsList_RegistersTwoReadOnlyTools asserts only 2 read-only tools are
+// registered and the annotation shape matches the manifest tools list; optional
+// args are inferred non-required via omitempty.
 func TestToolsList_RegistersTwoReadOnlyTools(t *testing.T) {
 	session, ctx := connectSession(t)
 	res, err := session.ListTools(ctx, nil)
@@ -142,7 +147,7 @@ func TestToolsList_RegistersTwoReadOnlyTools(t *testing.T) {
 	}
 }
 
-// schemaStringSlice 提取 JSON Schema map 中某字符串数组字段(如 required)。
+// schemaStringSlice extracts the string-array field (such as required) from a JSON Schema map.
 func schemaStringSlice(schema map[string]any, key string) []string {
 	raw, ok := schema[key].([]any)
 	if !ok {
@@ -158,7 +163,7 @@ func schemaStringSlice(schema map[string]any, key string) []string {
 	return out
 }
 
-// mustTempDir 在白名单目录 /tmp 下创建隔离临时目录并注册清理。
+// mustTempDir creates an isolated temp directory under the allowlist dir /tmp and registers cleanup.
 func mustTempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "daedalus-dupe-test-*")
@@ -173,8 +178,9 @@ func mustTempDir(t *testing.T) string {
 	return real
 }
 
-// ensureDefaultAllowlist 把白名单固定为内置默认值,隔离策略类测试的全局注入,
-// 并在用例结束恢复原值,保证扫描类测试可独立复跑。
+// ensureDefaultAllowlist pins the allowlist to the built-in defaults, isolating
+// tests from policy-class global injection, and restores the original at test
+// end so scan tests can rerun independently.
 func ensureDefaultAllowlist(t *testing.T) {
 	t.Helper()
 	orig := slices.Clone(pathguard.AllowedDirs)
@@ -182,7 +188,7 @@ func ensureDefaultAllowlist(t *testing.T) {
 	t.Cleanup(func() { pathguard.WithAllowedDirs(orig) })
 }
 
-// writeSizedFile 在 dir 下创建 name,内容为 size 字节(体积是唯一断言对象)。
+// writeSizedFile creates name under dir with size bytes of content (size is the only asserted property).
 func writeSizedFile(t *testing.T, dir, name string, size int) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -192,7 +198,7 @@ func writeSizedFile(t *testing.T, dir, name string, size int) string {
 	return path
 }
 
-// writeFileContent 在 dir 下创建 name,写入逐字内容。
+// writeFileContent creates name under dir with literal content.
 func writeFileContent(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -202,7 +208,7 @@ func writeFileContent(t *testing.T, dir, name, content string) string {
 	return path
 }
 
-// resultText 取出单文本块内容;工具错误同样以 text 承载。
+// resultText extracts the single text block content; tool errors are also carried as text.
 func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	if len(res.Content) != 1 {
@@ -215,7 +221,7 @@ func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	return text.Text
 }
 
-// decodeEntries 把 scan_large 的 JSON 文本解码为 largeEntry 列表。
+// decodeEntries decodes scan_large's JSON text into a largeEntry list.
 func decodeEntries(t *testing.T, res *mcp.CallToolResult) []largeEntry {
 	t.Helper()
 	var entries []largeEntry
@@ -225,7 +231,7 @@ func decodeEntries(t *testing.T, res *mcp.CallToolResult) []largeEntry {
 	return entries
 }
 
-// decodeGroups 把 scan_dupes 的 JSON 文本解码为 dupeGroup 列表。
+// decodeGroups decodes scan_dupes's JSON text into a dupeGroup list.
 func decodeGroups(t *testing.T, res *mcp.CallToolResult) []dupeGroup {
 	t.Helper()
 	var groups []dupeGroup
@@ -276,7 +282,8 @@ func TestScanLarge_TopN(t *testing.T) {
 		t.Errorf("结果未按体积降序: %+v", entries)
 	}
 
-	// 同一目录不截断时 5 个文件全部返回,证明是 top_n 截断而非漏扫。
+	// Without truncation the same directory returns all 5 files, proving this is
+	// top_n truncation, not missed scanning.
 	res, _, err = scanLarge(context.Background(), nil, ScanLargeInput{Dir: base})
 	if err != nil || res.IsError {
 		t.Fatalf("scan_large 默认 top_n 调用失败: err=%v res=%v", err, res)
@@ -360,7 +367,7 @@ func TestScanLarge_CtxCancel(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // 进入遍历前即取消,断言取消信号确定性传播。
+	cancel() // cancel before walking starts so cancellation propagation is deterministic
 
 	res, _, err := scanLarge(ctx, nil, ScanLargeInput{Dir: base, MinSize: 0, TopN: 5})
 	if !errors.Is(err, context.Canceled) {
@@ -427,8 +434,9 @@ func TestScanDupes_First1MB(t *testing.T) {
 	ensureDefaultAllowlist(t)
 	base := mustTempDir(t)
 
-	// dup1/dup2 共享前 1 MiB 但尾部不同:体积相同、全文不同,
-	// 只有 first_1mb 会把它们归为一组,sha256 不会(下条断言固定)。
+	// dup1/dup2 share the first 1 MiB but differ in the tail: same size,
+	// different whole contents; only first_1mb groups them, sha256 does not
+	// (pinned by the next assertion).
 	prefix := strings.Repeat("P", firstChunkSize)
 	dup1 := writeFileContent(t, base, "dup1.bin", prefix+"AAAA")
 	dup2 := writeFileContent(t, base, "dup2.bin", prefix+"BBBB")
@@ -457,7 +465,8 @@ func TestScanDupes_First1MB(t *testing.T) {
 		t.Errorf("dup1/dup2 同目录,same_dir 应为 true: %+v", group)
 	}
 
-	// 同一夹具换 sha256:全文不同 → 没有重复组(证明算法分支真实生效)。
+	// Same fixture with sha256: whole contents differ → no duplicate group
+	// (proving the algorithm branch really takes effect).
 	res, _, err = scanDupes(context.Background(), nil, ScanDupesInput{Dirs: []string{base}, Algo: algoSHA256})
 	if err != nil || res.IsError {
 		t.Fatalf("scan_dupes sha256 复跑失败: err=%v res=%v", err, res)
@@ -538,7 +547,7 @@ func TestScanDupes_MinSizeFilter(t *testing.T) {
 
 	res, _, err := scanDupes(context.Background(), nil, ScanDupesInput{
 		Dirs:    []string{base},
-		MinSize: 100 << 20, // 100 MiB:全部文件被过滤。
+		MinSize: 100 << 20, // 100 MiB: all files filtered out.
 		Algo:    algoSizeOnly,
 	})
 	if err != nil || res.IsError {
@@ -552,11 +561,12 @@ func TestScanDupes_MinSizeFilter(t *testing.T) {
 	}
 }
 
-// —— 硬链接(同一 inode)不算重复 ——
+// — Hardlinks (same inode) are not duplicates —
 
-// scannedFromPath 按真实文件的 stat 结果构造 scannedFile。
-// 折叠判据是 inode,手工只填 path/size 的条目 dev/ino 恒为 0,按保守规则
-// 不折叠,因此这里必须把真实 (dev, ino) 带上才能演练到折叠行为。
+// scannedFromPath builds a scannedFile from a real file's stat. The folding
+// criterion is inode; entries manually filling only path/size have dev/ino 0
+// and are conservatively not folded, so the real (dev, ino) must be carried
+// here to exercise folding.
 func scannedFromPath(t *testing.T, path string) scannedFile {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -576,13 +586,13 @@ func scannedFromPath(t *testing.T, path string) scannedFile {
 	}
 }
 
-// 折叠必须保留首次出现顺序,且只留首个同 inode 条目。
+// Folding must keep first-occurrence order and retain only the first entry per inode.
 func TestCollapseHardlinks_KeepsFirstOccurrence(t *testing.T) {
 	in := []scannedFile{
 		{path: "/x/a", dev: 1, ino: 10},
 		{path: "/x/b", dev: 1, ino: 10},
 		{path: "/x/c", dev: 1, ino: 11},
-		{path: "/x/d", dev: 2, ino: 10}, // 同 Ino 不同 Dev → 不是同一 inode
+		{path: "/x/d", dev: 2, ino: 10}, // same Ino, different Dev → not the same inode
 	}
 	out := collapseHardlinks(in)
 	var paths []string
@@ -595,8 +605,8 @@ func TestCollapseHardlinks_KeepsFirstOccurrence(t *testing.T) {
 	}
 }
 
-// 没采到 inode(dev/ino 都为 0)的条目一律不折叠:宁可漏折叠,也不把
-// 互不相关的文件误并成一份。
+// Entries with no collected inode (dev/ino both 0) are never folded: better to
+// miss a fold than wrongly merge unrelated files.
 func TestCollapseHardlinks_ZeroInodeNotCollapsed(t *testing.T) {
 	in := []scannedFile{
 		{path: "/x/a"},
@@ -607,7 +617,7 @@ func TestCollapseHardlinks_ZeroInodeNotCollapsed(t *testing.T) {
 	}
 }
 
-// 硬链接(同一 inode)不算重复文件:折叠后只剩一个成员,组不应出现。
+// A hardlink (same inode) is not a duplicate file: after folding only one member remains, so no group should appear.
 func TestGroupDuplicates_HardlinkPairIsNotDuplicate(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.txt")
@@ -634,7 +644,7 @@ func TestGroupDuplicates_HardlinkPairIsNotDuplicate(t *testing.T) {
 	}
 }
 
-// 硬链接 + 真重复混合:真重复那一份仍要成组,且 wasted_bytes 只算一份。
+// Hardlink plus real duplicate mixed: the real duplicate still forms a group, and wasted_bytes counts only one copy.
 func TestGroupDuplicates_HardlinkMixedWithRealDuplicate(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.txt")
@@ -668,8 +678,9 @@ func TestGroupDuplicates_HardlinkMixedWithRealDuplicate(t *testing.T) {
 	}
 }
 
-// 端到端复现 issue:硬链接 b.txt 指向 a.txt,c.txt 是同内容的真副本。
-// 期望只剩一组(折叠后的代表 + c.txt),wasted_bytes 只算一份。
+// End-to-end reproduction of the issue: hardlink b.txt points to a.txt, c.txt
+// is a real copy with the same content. Expected: only one group (folded
+// representative + c.txt), wasted_bytes counts one copy.
 func TestScanDupes_HardlinkNotReportedAsDuplicate(t *testing.T) {
 	ensureDefaultAllowlist(t)
 	base := mustTempDir(t)
@@ -704,7 +715,7 @@ func TestScanDupes_HardlinkNotReportedAsDuplicate(t *testing.T) {
 	}
 }
 
-// —— 策略接线(fail-closed)——
+// — Policy wiring (fail-closed) —
 
 func TestApplyPolicyCorrupt(t *testing.T) {
 	orig := slices.Clone(pathguard.AllowedDirs)
@@ -740,7 +751,7 @@ func TestApplyPolicyMissing(t *testing.T) {
 	if _, err := os.Stat(policy.ProductionPath); err == nil {
 		t.Skip("本机存在生产策略,跳过缺失演练")
 	}
-	t.Chdir(t.TempDir()) // 空目录上溯不可能命中仓库回溯路径(含 testdata 夹具)。
+	t.Chdir(t.TempDir()) // an empty dir cannot walk up into a repo fallback path (including testdata fixtures)
 	if err := applyPolicy(); err == nil {
 		t.Fatal("策略全缺失应 fail-closed 拒绝启动")
 	}

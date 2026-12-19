@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// walkForCleanup 是 disk-scan / disk-estimate 共用 walker:栈式深搜,不跟随
-// 符号链接,跳过非常规文件;按 category(路径前缀)分类收集;每个类别内按 size
-// 降序取 topN 后合并。每 progressStep 个文件回调 progress。
+// walkForCleanup is the walker shared by disk-scan / disk-estimate: stack-based
+// depth-first search, never following symlinks, skipping non-regular files;
+// collects by category (path prefix); within each category sorts by size
+// descending, takes topN, then merges. Calls progress every progressStep files.
 func walkForCleanup(ctx context.Context, root string, minSize int64, topN int, allowedCats map[string]bool, progress func(int)) ([]cleanItem, error) {
 	rootCategory := classifyPath(root)
 	if allowedCats != nil && !allowedCats[rootCategory] {
@@ -91,7 +92,7 @@ func walkForCleanup(ctx context.Context, root string, minSize int64, topN int, a
 	return flat, nil
 }
 
-// classifyPath 按路径前缀分桶到 category;不在任何白名单前缀则归 user_cache 兜底。
+// classifyPath buckets by path prefix into a category; prefixes outside every allowlist fall back to user_cache.
 func classifyPath(p string) string {
 	switch {
 	case strings.HasPrefix(p, "/var/log/journal"):

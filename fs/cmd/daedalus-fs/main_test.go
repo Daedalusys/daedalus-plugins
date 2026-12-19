@@ -1,5 +1,6 @@
-// daedalus-fs 的行为测试:用 NewInMemoryTransports 做真实 MCP 握手,
-// 断言 tools/list 与 ts 规格一致,并端到端验证 4 个工具的白名单语义。
+// Behavior tests for daedalus-fs: real MCP handshakes over
+// NewInMemoryTransports assert that tools/list matches the TS spec and
+// end-to-end verify allowlist semantics for all 4 tools.
 package main
 
 import (
@@ -20,8 +21,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// TestMain 把审计链指向临时文件:write_file/move_file 为 fail-closed,
-// 若沿用默认 /var/log 落点,无写权限的测试环境会把正常操作误判为断链。
+// TestMain points the audit chain at a temp file: write_file/move_file fail
+// closed, and keeping the default /var/log destination would make a test
+// environment without write permission misclassify normal operations as a
+// broken chain.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-fs-audit-main-*")
 	if err != nil {
@@ -34,8 +37,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// connectSession 按 cmd/daedalus-smoke 实证形态建立内存内客户端/服务器会话,
-// 并在测试结束校验服务器随连接关闭而优雅退出。
+// connectSession builds an in-memory client/server session following the
+// measured shape in cmd/daedalus-smoke, and at test end verifies the server
+// exits gracefully when the connection closes.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -63,7 +67,7 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callToolText 调用工具并返回 (结果, 首个文本块内容)。
+// callToolText calls a tool and returns (result, first text block content).
 func callToolText(t *testing.T, session *mcp.ClientSession, ctx context.Context, tool string, args map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -80,7 +84,7 @@ func callToolText(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	return res, text.Text
 }
 
-// wantAnnotation 是 tools/list 注解断言的期望值(逐字对齐 fs_server.ts)。
+// wantAnnotation is the expected value for tools/list annotation assertions (verbatim against fs_server.ts).
 type wantAnnotation struct {
 	name        string
 	description string
@@ -92,7 +96,7 @@ type wantAnnotation struct {
 	properties  []string
 }
 
-// TestToolsList_MatchesDenoSpec 断言工具数量、名称、描述、注解与参数 schema。
+// TestToolsList_MatchesDenoSpec asserts tool count, names, descriptions, annotations and parameter schema.
 func TestToolsList_MatchesDenoSpec(t *testing.T) {
 	session, ctx := connectSession(t)
 	res, err := session.ListTools(ctx, nil)
@@ -180,7 +184,7 @@ func TestToolsList_MatchesDenoSpec(t *testing.T) {
 	}
 }
 
-// schemaStringSlice 提取 JSON Schema map 中某字符串数组字段(如 required)。
+// schemaStringSlice extracts a string-array field (such as required) from a JSON Schema map.
 func schemaStringSlice(schema map[string]any, key string) []string {
 	raw, ok := schema[key].([]any)
 	if !ok {
@@ -245,8 +249,8 @@ func TestReadFile_DirectoryTarget(t *testing.T) {
 	}
 }
 
-// TestWriteFile_MkdirListMove 覆盖 write_file 建父目录、UTF-16 计数、
-// list_dir 的 JSON 数组形态与排序、move_file 的完整闭环。
+// TestWriteFile_MkdirListMove covers write_file parent creation, UTF-16
+// counting, list_dir's JSON array shape and sorting, and the full move_file loop.
 func TestWriteFile_MkdirListMove(t *testing.T) {
 	session, ctx := connectSession(t)
 	base := mustTempDir(t)
@@ -260,7 +264,7 @@ func TestWriteFile_MkdirListMove(t *testing.T) {
 		t.Errorf("write 消息 = %q, want %q", text, want)
 	}
 
-	// 非 BMP 字符占 2 个 UTF-16 码元(ts content.length 语义):🙂=2 + "ab"=2 → 4。
+	// Non-BMP characters occupy 2 UTF-16 code units (TS content.length semantics): 🙂=2 + "ab"=2 → 4.
 	emoji := filepath.Join(base, "b.txt")
 	_, text = callToolText(t, session, ctx, "write_file", map[string]any{"path": emoji, "content": "🙂ab"})
 	if want := fmt.Sprintf("Successfully wrote 4 characters to %s", emoji); text != want {
@@ -306,7 +310,7 @@ func TestWriteFile_RejectedOutside(t *testing.T) {
 	}
 }
 
-// TestNullByteAndMissingArgs 覆盖畸形输入:null 字节路径与缺失必填参数。
+// TestNullByteAndMissingArgs covers malformed input: null-byte paths and missing required arguments.
 func TestNullByteAndMissingArgs(t *testing.T) {
 	session, ctx := connectSession(t)
 
@@ -315,7 +319,8 @@ func TestNullByteAndMissingArgs(t *testing.T) {
 		t.Errorf("null 字节未被拦截: isError=%v text=%q", res.IsError, text)
 	}
 
-	// 缺失 required=path:SDK schema 校验层拦截,同样以 isError 结果返回。
+	// Missing required=path: the SDK schema validation layer rejects it, also
+	// returned as an isError result.
 	res, text = callToolText(t, session, ctx, "read_file", map[string]any{})
 	if !res.IsError {
 		t.Errorf("缺失 path 竟然成功: %q", text)
@@ -325,7 +330,7 @@ func TestNullByteAndMissingArgs(t *testing.T) {
 	}
 }
 
-// mustTempDir 在 fs 白名单目录 /tmp 下创建隔离临时目录并注册清理。
+// mustTempDir creates an isolated temp directory under the fs allowlist dir /tmp and registers cleanup.
 func mustTempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "daedalus-fs-test-*")
@@ -340,13 +345,14 @@ func mustTempDir(t *testing.T) string {
 	return real
 }
 
-// policy.toml 单一事实源接线测试:经 DAEDALUS_POLICY_PATH 指向 testdata 后
-// 调用 applyPolicy,断言 [fs].allowed_dirs 逐字进入 pathguard 并在真实 MCP
-// 往返中生效。
+// policy.toml single-source-of-truth wiring test: DAEDALUS_POLICY_PATH points
+// at testdata, applyPolicy is called, and the test asserts [fs].allowed_dirs
+// lands verbatim in pathguard and takes effect in a real MCP round trip.
 
-// TestPolicyInjection_FollowsPolicyToml 证明策略注入端到端生效:
-// testdata 把白名单收缩为仅 /tmp 后,/tmp 放行、/var/log 与 /etc 被拒,
-// 且拒绝消息回显的是策略白名单(证明校验器读的是注入值而非常量)。
+// TestPolicyInjection_FollowsPolicyToml proves policy injection works end to
+// end: testdata shrinks the allowlist to /tmp only, then /tmp is allowed while
+// /var/log and /etc are denied, and the denial message echoes the policy
+// allowlist (proving the validator reads the injected value rather than a constant).
 func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	orig := slices.Clone(pathguard.AllowedDirs)
 	t.Cleanup(func() { pathguard.WithAllowedDirs(orig) })
@@ -370,7 +376,8 @@ func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	if !res.IsError || !strings.Contains(text, "outside allowed directories") {
 		t.Fatalf("注入 /tmp-only 后 /var/log 应被拒: isError=%v text=%q", res.IsError, text)
 	}
-	// 拒绝消息的白名单回显必须来自注入值(现状默认回显含 /home、/var/log)。
+	// The allowlist echoed in the denial must come from the injected value (the
+	// default echo includes /home and /var/log).
 	if !strings.Contains(text, "outside allowed directories (/tmp)") {
 		t.Errorf("拒绝消息未回显策略白名单 /tmp: %q", text)
 	}
@@ -379,8 +386,8 @@ func TestPolicyInjection_FollowsPolicyToml(t *testing.T) {
 	}
 }
 
-// TestPolicyInjection_CorruptRefusesStartup 固定 fail-closed:
-// 损坏 TOML → applyPolicy 报错(main 据此拒绝启动)。
+// TestPolicyInjection_CorruptRefusesStartup pins fail-closed: corrupt TOML
+// makes applyPolicy return an error (main refuses to start on it).
 func TestPolicyInjection_CorruptRefusesStartup(t *testing.T) {
 	t.Setenv(policy.EnvPolicyPath, filepath.Join("testdata", "corrupt.toml"))
 	if err := applyPolicy(); err == nil {
@@ -388,9 +395,10 @@ func TestPolicyInjection_CorruptRefusesStartup(t *testing.T) {
 	}
 }
 
-// TestPolicyInjection_MissingFailClosed 固定缺失语义:
-// 显式指向缺失 = 硬错误(不静默降级);整体缺失默认 fail-closed 拒启,
-// 仅 DAEDALUS_POLICY_MODE=development opt-in 才回退 Default(白名单 3 目录)。
+// TestPolicyInjection_MissingFailClosed pins missing-policy semantics: an
+// explicit missing path is a hard error (no silent downgrade); a wholly missing
+// policy defaults to fail-closed refusal, and only
+// DAEDALUS_POLICY_MODE=development opts into Default (3-dir allowlist).
 func TestPolicyInjection_MissingFailClosed(t *testing.T) {
 	orig := slices.Clone(pathguard.AllowedDirs)
 	t.Cleanup(func() { pathguard.WithAllowedDirs(orig) })
@@ -404,7 +412,7 @@ func TestPolicyInjection_MissingFailClosed(t *testing.T) {
 	if _, err := os.Stat(policy.ProductionPath); err == nil {
 		t.Skip("本机存在生产策略,跳过缺失演练")
 	}
-	t.Chdir(t.TempDir()) // 空目录上溯不可能命中仓库回溯路径。
+	t.Chdir(t.TempDir()) // an empty dir cannot walk up into a repo fallback path
 	if err := applyPolicy(); err == nil {
 		t.Fatal("全缺失应 fail-closed 拒绝启动")
 	}
@@ -417,7 +425,7 @@ func TestPolicyInjection_MissingFailClosed(t *testing.T) {
 	}
 }
 
-// auditLine 是哈希链日志一行的最小解析形态。
+// auditLine is the minimal parsed shape of one hash-chain log line.
 type auditLine struct {
 	Identity  string         `json:"identity"`
 	Tool      string         `json:"tool"`
@@ -427,9 +435,10 @@ type auditLine struct {
 	EntryHash string         `json:"entry_hash"`
 }
 
-// TestAuditLog_SuccessAndDenied 固定 fs 的审计口径:成功的 write_file 与被拒的
-// 越界 read_file 各追加一条;write 条目只记 path/bytes(正文严禁进链),denied 条目
-// 带 error 摘要;哈希链字段齐备且 Verify 通过。
+// TestAuditLog_SuccessAndDenied pins fs audit behavior: a successful write_file
+// and a denied out-of-scope read_file each append an entry; the write entry
+// records only path/bytes (body content must never enter the chain), the denied
+// entry carries an error summary; hash-chain fields are complete and Verify passes.
 func TestAuditLog_SuccessAndDenied(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	t.Setenv(audit.EnvLogPath, logPath)
@@ -495,8 +504,9 @@ func TestAuditLog_SuccessAndDenied(t *testing.T) {
 	}
 }
 
-// useTestdataPolicy 把策略夹具注入包级状态,并在用例结束后还原白名单:
-// 夹具把白名单收缩为仅 /tmp,注入不还原会污染后续用例。
+// useTestdataPolicy injects the policy fixture into package state and restores
+// the allowlist after the test: the fixture shrinks the allowlist to /tmp only,
+// so not restoring it would pollute later tests.
 func useTestdataPolicy(t *testing.T) {
 	t.Helper()
 	origDirs := slices.Clone(pathguard.AllowedDirs)
@@ -508,8 +518,9 @@ func useTestdataPolicy(t *testing.T) {
 	}
 }
 
-// TestReadFile_TruncatesAboveLimit 固定超限读取的截断契约:响应以机器可
-// 解析的截断头开头,头后是被截断的正文,正文长度恰为策略上限。
+// TestReadFile_TruncatesAboveLimit pins the over-limit read contract: the
+// response starts with a machine-parseable truncation header followed by the
+// truncated body, whose length is exactly the policy cap.
 func TestReadFile_TruncatesAboveLimit(t *testing.T) {
 	useTestdataPolicy(t)
 
@@ -538,8 +549,9 @@ func TestReadFile_TruncatesAboveLimit(t *testing.T) {
 	}
 }
 
-// TestReadFile_UnderLimitIsByteIdentical 固定未截断时的逐字等价:返回值就是
-// 文件原文,且不带任何截断标记(既有调用方的读文件行为不得改变)。
+// TestReadFile_UnderLimitIsByteIdentical pins byte identity when not truncated:
+// the returned value is the file verbatim with no truncation marker (existing
+// callers' read behavior must not change).
 func TestReadFile_UnderLimitIsByteIdentical(t *testing.T) {
 	useTestdataPolicy(t)
 
