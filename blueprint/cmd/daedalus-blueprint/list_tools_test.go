@@ -1,10 +1,10 @@
 package main
 
-// list_tools_test.go —— blueprint_list / blueprint_inspect 的内存内 MCP 往返测试。
+// list_tools_test.go — in-memory MCP round-trip tests for blueprint_list / blueprint_inspect.
 //
-// 复用 daedalus-pkg/main_test.go 的 connectSession/callToolText 形态:
-// 构造独立 app(newRegistry + 真实嵌入数据),经 mcp.NewInMemoryTransports
-// 建立客户端会话,断言工具的结果 JSON 形状与 not-found 错误。
+// Reuses the connectSession/callToolText shape from daedalus-pkg/main_test.go: builds an
+// isolated app (newRegistry + real embedded data), opens a client session over
+// mcp.NewInMemoryTransports, and asserts the result JSON shape and the not-found error.
 
 import (
 	"context"
@@ -23,10 +23,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// TestMain 把审计链指向临时文件:六个工具的成功/被拒调用都会真实追加哈希链
-// 条目,若不隔离,解析链会落到默认 /var/log——无写权限的环境徒增 stderr
-// 警告、有权限的机器污染真实审计链(测试隔离纪律,与 fs/service 同款)。
-// 个别测试用 t.Setenv 覆写本基线以做精确计数。
+// TestMain points the audit chain at a temp file: successful and rejected calls across all
+// six tools really append hash-chain entries, and without isolation the chain would resolve
+// to the default /var/log — adding stderr warnings on hosts without write permission and
+// polluting the real chain on hosts with it (test isolation discipline, as in fs/service).
+// Individual tests override this baseline with t.Setenv for exact counts.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-blueprint-audit-main-*")
 	if err != nil {
@@ -39,11 +40,12 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// newTestApp 构造真实注册表(嵌入蓝图)+ app,供内存会话测试。
+// newTestApp builds the real registry (embedded blueprints) + app for in-memory session tests.
 func newTestApp(t *testing.T) *app {
 	t.Helper()
-	// 全新 CI 环境回溯不到仓库 policy.toml,而策略缺失默认 fail-closed:
-	// 测试显式 development opt-in 回退内置默认(测试各自覆写所需边界)。
+	// A fresh CI environment cannot trace back to the repo policy.toml and a missing policy
+	// is fail-closed by default: the test explicitly opts into development to fall back to
+	// the built-in defaults (each test overrides the boundaries it needs).
 	t.Setenv(policy.EnvPolicyMode, policy.PolicyModeDevelopment)
 	reg, err := newRegistry(blueprint.MustLoad(EmbeddedBlueprints()))
 	if err != nil {
@@ -52,7 +54,7 @@ func newTestApp(t *testing.T) *app {
 	return newApp(reg)
 }
 
-// connectServer 建立内存内 MCP 会话(与 daedalus-pkg 同款)。
+// connectServer opens an in-memory MCP session (same as daedalus-pkg).
 func connectServer(t *testing.T, a *app) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer(a)
@@ -78,7 +80,7 @@ func connectServer(t *testing.T, a *app) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callText 调用工具并返回 (原始结果, 首个文本块内容)。
+// callText calls a tool and returns (raw result, first text block content).
 func callText(t *testing.T, session *mcp.ClientSession, ctx context.Context, tool string, args any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -95,7 +97,7 @@ func callText(t *testing.T, session *mcp.ClientSession, ctx context.Context, too
 	return res, text.Text
 }
 
-// TestListTool_Happy 断言 blueprint_list 返回 6 个蓝图的摘要且字段完整。
+// TestListTool_Happy asserts blueprint_list returns summaries for all six blueprints with full fields.
 func TestListTool_Happy(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -111,7 +113,7 @@ func TestListTool_Happy(t *testing.T) {
 	if len(summaries) != 6 {
 		t.Fatalf("蓝图表数量 = %d, want 6", len(summaries))
 	}
-	// 首项应为字典序第一个 id,且字段非空。
+	// The first item is the lexicographically first id, with non-empty fields.
 	first := summaries[0]
 	if first.ID == "" || first.DisplayName == "" || first.Version == "" || first.Category == "" {
 		t.Errorf("摘要字段不完整: %+v", first)
@@ -121,7 +123,7 @@ func TestListTool_Happy(t *testing.T) {
 	}
 }
 
-// TestInspectTool_Happy 断言 blueprint_inspect 返回完整详情且含 manifest 字段。
+// TestInspectTool_Happy asserts blueprint_inspect returns the full detail including manifest fields.
 func TestInspectTool_Happy(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -154,7 +156,7 @@ func TestInspectTool_Happy(t *testing.T) {
 	}
 }
 
-// TestInspectTool_NotFound 断言 unknown name 返回明确错误。
+// TestInspectTool_NotFound asserts an unknown name returns a clear error.
 func TestInspectTool_NotFound(t *testing.T) {
 	a := newTestApp(t)
 	session, ctx := connectServer(t, a)
@@ -168,10 +170,10 @@ func TestInspectTool_NotFound(t *testing.T) {
 	}
 }
 
-// TestAudit_ListAppendsOneLine 钉 blueprint_list 的审计口径(镜像 fs 的
-// 审计钉死测试):一次成功调用恰追加一条哈希链条目,identity 固定
-// daedalus-blueprint、outcome 固定 success、args 为空对象;audit.Verify
-// 证链。t.Setenv 把链指到本测试独占文件,精确计数不被其他测试污染。
+// TestAudit_ListAppendsOneLine pins blueprint_list's audit accounting (mirrors fs's audit
+// pin test): one successful call appends exactly one hash-chain entry, identity fixed to
+// daedalus-blueprint, outcome to success, args an empty object; audit.Verify confirms the
+// chain. t.Setenv points the chain at a test-private file so other tests cannot pollute the count.
 func TestAudit_ListAppendsOneLine(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	t.Setenv(audit.EnvLogPath, logPath)

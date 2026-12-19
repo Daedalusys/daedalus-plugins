@@ -10,8 +10,8 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
-// buildFields 从 schema 的 Properties 生成表单字段。顺序按属性名排序,保证
-// 同一份 schema 每次渲染顺序一致(Go map 迭代无序)。
+// buildFields generates the form fields from the schema's Properties. Sorted by property
+// name so the same schema renders in the same order every time (Go map iteration is unordered).
 func buildFields(cb *compiledBlueprint, values map[string]string) []uiField {
 	if cb.schemaResolved == nil {
 		return nil
@@ -61,7 +61,7 @@ func buildFields(cb *compiledBlueprint, values map[string]string) []uiField {
 	return fields
 }
 
-// schemaDefaultText 把 schema 的 default 转成表单可回填的 (bool 态, 文本)。
+// schemaDefaultText turns a schema default into the form's echoable (bool state, text).
 func schemaDefaultText(ps *jsonschema.Schema) (bool, string) {
 	if ps.Default == nil {
 		return false, ""
@@ -91,7 +91,7 @@ func schemaDefaultText(ps *jsonschema.Schema) (bool, string) {
 	}
 }
 
-// isTruthy 判定 checkbox 提交值是否代表"选中"。
+// isTruthy reports whether a checkbox value means "checked".
 func isTruthy(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "on", "true", "1", "yes":
@@ -100,9 +100,9 @@ func isTruthy(v string) bool {
 	return false
 }
 
-// coerceParams 把表单原值(全部是字符串)按 schema 归一化成 JSON 值。
-// 表单无法表达数字/布尔/数组的类型,这一层是"表单 → blueprint_render 入参"
-// 的唯一转换点;不在模板或 JS 里各写一套。
+// coerceParams normalizes raw form values (all strings) into JSON values per the schema.
+// The form cannot express number/boolean/array types, so this layer is the only
+// "form → blueprint_render params" conversion point; no second copy in the template or JS.
 func coerceParams(cb *compiledBlueprint, raw map[string]string) (map[string]any, error) {
 	params := make(map[string]any, len(raw))
 	if cb == nil || cb.schemaResolved == nil {
@@ -125,7 +125,7 @@ func coerceParams(cb *compiledBlueprint, raw map[string]string) (map[string]any,
 		}
 		rawVal, ok := raw[name]
 		if !ok {
-			continue // 缺席交给 schema default / fillTemplateData
+			continue // absence is left to the schema default / fillTemplateData
 		}
 		v, set, err := coerceField(name, ps, rawVal, required[name])
 		if err != nil {
@@ -138,8 +138,8 @@ func coerceParams(cb *compiledBlueprint, raw map[string]string) (map[string]any,
 	return params, nil
 }
 
-// coerceField 按 schema 类型归一化单个字段。set=false 表示"留空即缺席"
-// (非必填字符串为空),让它回落到 schema 默认值 / 模板零值。
+// coerceField normalizes one field by its schema type. set=false means "blank is absent"
+// (an empty optional string), letting it fall back to the schema default / template zero value.
 func coerceField(name string, ps *jsonschema.Schema, raw string, required bool) (any, bool, error) {
 	switch ps.Type {
 	case "boolean":
@@ -187,7 +187,7 @@ func coerceField(name string, ps *jsonschema.Schema, raw string, required bool) 
 	}
 }
 
-// splitCSV 把逗号分隔的输入切成条目(去空白、丢空项)。
+// splitCSV splits comma-separated input into entries (trim whitespace, drop empties).
 func splitCSV(raw string) []string {
 	raw = strings.ReplaceAll(raw, "，", ",")
 	parts := strings.Split(raw, ",")

@@ -1,10 +1,11 @@
 package main
 
-// state.go —— daedalus-blueprint 的进程内状态:注册表与 plan store,以及
-// 横跨 render/apply/status/remove 四个工具共用的纯函数助手。
+// state.go — in-process state for daedalus-blueprint: the registry and the plan store,
+// plus the pure helpers shared across render/apply/status/remove.
 //
-// 注册表在 main 启动时从嵌入数据 MustLoad 编译(含 schema 预编译);两处状态都
-// 由 app 持有并在 newServer 时注入 handler,绝不使用赤裸的全局变量。
+// The registry is compiled at startup from the embedded data via MustLoad (including
+// schema pre-compilation); the app owns both states and injects them into handlers in
+// newServer — never a bare package-level global.
 
 import (
 	"crypto/rand"
@@ -22,30 +23,31 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/confirmation"
 )
 
-// compiledBlueprint 把一个 *blueprint.Blueprint 与其预编译产物绑定在一起;
-// 预编译发生在启动期,render 路径零编译开销。
+// compiledBlueprint binds a *blueprint.Blueprint to its precompiled products;
+// precompilation happens at startup so the render path has zero compile cost.
 type compiledBlueprint struct {
 	Blueprint *blueprint.Blueprint
 
-	// schemaResolved 为 nil 仅对应"无 schema 文件"的合法态(编译失败在启动即
-	// panic,不会走到这里)。
+	// schemaResolved is nil only in the legitimate "no schema file" case
+	// (a compile failure panics at startup and never reaches here).
 	schemaResolved *jsonschema.Resolved
 	schemaRaw      []byte
 	templateRaw    string
 	template       *template.Template
-	// postCheckCmd 是 post_check.sh 原文;v1 由服务器按 shellpolicy 白名单逐行
-	// argv 直发,此处保留原文供 audit/inspect 回显。
+	// postCheckCmd is the raw post_check.sh text; the server runs it line by line as
+	// argv against the shellpolicy allowlist, and this raw copy is kept for inspect echo.
 	postCheckCmd  string
 	readmeSummary string
 }
 
 type registry struct {
 	byID map[string]*compiledBlueprint
-	ids  []string // 按 id 字典序,保证 list 输出顺序稳定。
+	ids  []string // sorted by id so list output order is stable.
 }
 
-// newRegistry 构建编译注册表:schema.json / template.tmpl 的加载与编译都在此
-// 一次性完成;任何蓝图内容缺陷即返回 error(fail-closed),由调用方 panic 拒启。
+// newRegistry builds the compiled registry: loading and compiling schema.json /
+// template.tmpl happens here in one pass; any blueprint content defect returns an error
+// (fail-closed) and the caller refuses to start.
 func newRegistry(bs []*blueprint.Blueprint) (*registry, error) {
 	r := &registry{byID: make(map[string]*compiledBlueprint, len(bs))}
 	for _, b := range bs {
@@ -59,7 +61,7 @@ func newRegistry(bs []*blueprint.Blueprint) (*registry, error) {
 	return r, nil
 }
 
-// compileBlueprint 把单个蓝图绑定到其嵌入数据文件;文件缺失或解析失败即 error。
+// compileBlueprint binds one blueprint to its embedded data files; a missing or unparsable file is an error.
 func compileBlueprint(b *blueprint.Blueprint) (*compiledBlueprint, error) {
 	fsRoot := EmbeddedBlueprints()
 	dir := b.ID
@@ -79,8 +81,8 @@ func compileBlueprint(b *blueprint.Blueprint) (*compiledBlueprint, error) {
 		cb.schemaResolved = resolved
 	}
 
-	// template.tmpl:启动期 Parse;用 missingkey=error 严格处理缺失键
-	// (防模板引用未定义字段时静默输出空串)。
+	// template.tmpl is parsed at startup with missingkey=error (otherwise a template
+	// referencing an undefined field would silently render an empty string).
 	tmplRaw, err := readFSFile(fsRoot, dir+"/template.tmpl")
 	if err != nil {
 		return nil, fmt.Errorf("读取 template.tmpl 失败: %w", err)
@@ -107,7 +109,7 @@ func (r *registry) get(id string) (*compiledBlueprint, bool) {
 	return cb, ok
 }
 
-// orderedIDs 返回按字典序排序的蓝图 id 列表(保证 list 输出顺序稳定)。
+// orderedIDs returns the blueprint ids in sorted order (keeps list output stable).
 func (r *registry) orderedIDs() []string {
 	return r.ids
 }
@@ -118,16 +120,16 @@ type renderedPlan struct {
 	Rendered string
 	Target   string
 	Token    confirmation.ConfirmToken
-	// RemoveToken 是 apply 成功后为该 plan 生成的 remove 确认令牌;校验时比对
-	// plan store 中存下的令牌而非任意非空串。
+	// RemoveToken is the remove confirmation token generated for this plan on a
+	// successful apply; remove compares against the stored token, not any non-empty string.
 	RemoveToken confirmation.ConfirmToken
-	// Applied 标记该 plan 是否已成功 apply;remove 用它判断"已应用",不用
-	// 会消费令牌的 VerifyConfirmToken 做只读探测。
+	// Applied marks whether this plan was applied successfully; remove reads this flag
+	// instead of probing with VerifyConfirmToken, which would consume the token.
 	Applied bool
 }
 
 type planStore struct {
-	mu sync.Mutex // 串行化读写(工具调用可并发命中各 plan)
+	mu sync.Mutex // serializes access; tool calls can hit each plan concurrently
 	m  map[string]renderedPlan
 }
 
@@ -135,7 +137,7 @@ func newPlanStore() *planStore {
 	return &planStore{m: make(map[string]renderedPlan)}
 }
 
-// 同名 plan_id 后写覆盖先写。
+// A later put with the same plan_id overwrites the earlier one.
 func (s *planStore) put(id string, p renderedPlan) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,16 +163,17 @@ func (s *planStore) countByName(name string) int {
 	return n
 }
 
-// readFSFile 从嵌入 FS 读文件原文;error 透传(调用方按需区分"可选文件缺失"
-// 与"必需文件缺失")。
+// readFSFile reads raw file bytes from the embedded FS; errors pass through so the
+// caller can tell an optional file missing from a required one.
 func readFSFile(fsys fs.FS, name string) ([]byte, error) {
 	return fs.ReadFile(fsys, name)
 }
 
-// fillTemplateData 用 schema 的 default 补齐 params 中缺席的键:missingkey=error
-// 会把模板对缺席字段的访问判为错误,而蓝图 schema 大量字段带 default(如
-// ssl:false)且模板依赖这些默认值,故渲染前必须填补,使"未显式传参"与"显式传
-// 默认值"在模板视角等价。仅按顶层 Properties 逐键检查。
+// fillTemplateData fills keys absent from params with the schema defaults: missingkey=error
+// treats a template read of an absent field as an error, and blueprint schemas carry many
+// defaults (e.g. ssl:false) that templates rely on, so the gap must be filled before rendering
+// to make "not passed" equivalent to "passed the default" from the template's view.
+// Only top-level Properties are checked.
 func fillTemplateData(resolved *jsonschema.Resolved, params map[string]any) map[string]any {
 	if resolved == nil {
 		return params
@@ -194,16 +197,17 @@ func fillTemplateData(resolved *jsonschema.Resolved, params map[string]any) map[
 				continue
 			}
 		}
-		// optional 无 default 的字段:填类型零值,保证 missingkey=error 下
-		// 模板的 `{{ if .field }}` 求值不会因缺键报错(optional 语义 =
-		// "缺席视为假/空",与模板 if/else 分支的直觉一致)。
+		// Optional field with no default: fill the type zero value so `{{ if .field }}`
+		// does not fail on a missing key under missingkey=error (optional means "absent
+		// reads as false/empty", matching the template if/else intuition).
 		out[k] = zeroValueFor(ps)
 	}
 	return out
 }
 
-// zeroValueFor 按 schema 类型声明给出渲染数据的零值(仅用于模板缺键防护)。
-// 类型未知或组合类型时保守取 ""——字符串零值对 if 求值同样为假。
+// zeroValueFor returns the render-data zero value for a schema type (template missing-key
+// protection only). Unknown or composite types conservatively get "" — the empty string
+// is falsy in an if evaluation too.
 func zeroValueFor(ps *jsonschema.Schema) any {
 	if ps == nil {
 		return ""
@@ -222,9 +226,9 @@ func zeroValueFor(ps *jsonschema.Schema) any {
 	}
 }
 
-// normalizeJSONNumbers 递归把 JSON 解码产生的整值 float64 转成 int:模板里存在
-// 整数比较(如 `eq $p 443`),float64 与 int 字面量经 eq 比较会报 "incompatible
-// types";非整值(如 443.5)保留 float64。
+// normalizeJSONNumbers recursively turns whole-value float64 from JSON decoding into int:
+// templates compare integers (e.g. `eq $p 443`) and eq on float64 vs an int literal fails
+// with "incompatible types"; non-whole values (e.g. 443.5) stay float64.
 func normalizeJSONNumbers(v any) any {
 	switch t := v.(type) {
 	case float64:
@@ -249,8 +253,9 @@ func normalizeJSONNumbers(v any) any {
 	}
 }
 
-// validateOutputPath 校验目标路径是否落在允许目录内;采用 pathguard 同款"段
-// 边界前缀"比较(防 /etc/nginx 匹配 /etc/nginx2),逐目录比对 clean 后的路径。
+// validateOutputPath checks the target path is inside an allowed dir; it uses the same
+// segment-boundary prefix comparison as pathguard (so /etc/nginx does not match
+// /etc/nginx2), comparing cleaned paths per allowed dir.
 func validateOutputPath(outputDirs []string, target string) bool {
 	t := cleanPath(target)
 	for _, dir := range outputDirs {
@@ -262,9 +267,10 @@ func validateOutputPath(outputDirs []string, target string) bool {
 	return false
 }
 
-// cleanPath 做词法规范化(去冗余 '/' 与尾部 '/'),不解析符号链接——
-// 输出目录边界校验只关心词法前缀;落盘前的符号链接逃逸由
-// validateOutputPathResolved(apply_tool.go)的 realpath 包含性门另行把关。
+// cleanPath normalizes lexically (collapses redundant '/' and drops a trailing '/')
+// without resolving symlinks — the output-dir boundary check only cares about the lexical
+// prefix; symlink escape before writing is caught separately by the realpath containment
+// gate in validateOutputPathResolved (apply_tool.go).
 func cleanPath(p string) string {
 	s := strings.ReplaceAll(p, "//", "/")
 	for strings.Contains(s, "//") {
@@ -273,10 +279,10 @@ func cleanPath(p string) string {
 	return strings.TrimRight(s, "/")
 }
 
-// lineDiff 做简单行级 diff(不引入新依赖,不用 go-difflib):返回"从 old
-// 派生到 new"的补丁视图。old 为空(目标文件不存在)→ 全部行以 '+' 前缀;
-// 其余逐行:相同行保序、被替换行以 '-old' / '+new' 成对展示。
-// 这是低成本的人类可读 diff,仅用于 render 结果的 preview。
+// lineDiff does a simple line-level diff (no new dependency, no go-difflib): returns the
+// patch view deriving new from old. An empty old (target file absent) renders every line
+// with a '+' prefix; otherwise lines keep order and replaced lines show as '-old' / '+new'
+// pairs. This is a cheap human-readable diff for the render preview only.
 func lineDiff(old, new string) string {
 	if old == "" {
 		var b strings.Builder
@@ -288,8 +294,9 @@ func lineDiff(old, new string) string {
 	return unifiedDiff(old, new)
 }
 
-// unifiedDiff 基于逐行最长公共子序列输出极小替换视图:相同行原样;删行 '-x';
-// 增行 '+x'。经典二维 DP(蓝图配置片段通常 <200 行,复杂度可接受)。
+// unifiedDiff emits a minimal replacement view from a line-level longest common
+// subsequence: equal lines as-is, deletions '-x', additions '+x'. Classic 2-D DP
+// (blueprint config fragments are usually <200 lines, so the cost is acceptable).
 func unifiedDiff(old, new string) string {
 	oldLines := strings.Split(old, "\n")
 	newLines := strings.Split(new, "\n")
@@ -357,8 +364,8 @@ func lcsTable(a, b []string) []lcsCell {
 	return cells
 }
 
-// newPlanID 生成 plan_id(crypto/rand 8 字节,与 tx-id 同形状);rand 失败即
-// panic(fail-closed)。
+// newPlanID generates a plan_id (crypto/rand, 8 bytes, same shape as tx-id); a rand
+// failure panics (fail-closed).
 func newPlanID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {

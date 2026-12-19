@@ -1,11 +1,12 @@
-// Command daedalus-blueprint 是蓝图能力 MCP 服务器(stdio JSON-RPC)。
+// Command daedalus-blueprint is the blueprint-capability MCP server (stdio JSON-RPC).
 //
-// 提供 6 个工具(blueprint_list / blueprint_inspect / blueprint_render /
-// blueprint_apply / blueprint_status / blueprint_remove),把可复用的参数化配置
-// 模板以"渲染预览 → 确认令牌 → 事务应用"的安全流程交付。蓝图数据经 //go:embed
-// 编入二进制;secret 引用只接受 secret:// 形态(明文 fail-closed 拒绝)。安全
-// 策略经 policy.LoadOrDefault 注入(输出目录 / post_check 命令 / reload 服务
-// 三张白名单)。
+// It serves six tools (blueprint_list / blueprint_inspect / blueprint_render /
+// blueprint_apply / blueprint_status / blueprint_remove), delivering reusable
+// parameterized config templates through "render preview → confirm token → apply".
+// Blueprint data is embedded via //go:embed; secrets are accepted only as secret://
+// references (plaintext is refused, fail-closed). Security policy comes from
+// policy.LoadOrDefault (three allowlists: output dirs / post_check commands / reload
+// services).
 package main
 
 import (
@@ -31,12 +32,12 @@ import (
 
 const serverName = "daedalus-blueprint"
 
-// blueprintIdentity 是审计日志的调用者身份(与 daedalus-tx 的 txIdentity 同源)。
+// blueprintIdentity is the caller identity in the audit log (same origin as daedalus-tx's txIdentity).
 const blueprintIdentity = "daedalus-blueprint"
 
 func main() {
-	// 子命令分发:ui 是独立的常驻 HTTP 模式(见 ui.go),不能挂在 stdio MCP
-	// 进程上 —— MCP 模式下每次工具调用起一个进程、用完即退。
+	// Subcommand dispatch: ui is a separate long-lived HTTP mode (see ui.go) and cannot
+	// ride on the stdio MCP process — in MCP mode each tool call starts a process and exits when done.
 	if len(os.Args) > 1 && os.Args[1] == "ui" {
 		os.Exit(runUI(os.Args[2:]))
 	}
@@ -48,8 +49,8 @@ func main() {
 	}
 	server := newServer(app)
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,保持 stdout
-	// 的 JSON-RPC 数据流完整(与 daedalus-pkg 同款)。
+	// SIGINT/SIGTERM triggers a graceful exit; after Run returns, errors go to stderr so
+	// the JSON-RPC stream on stdout stays intact (same as daedalus-pkg).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -59,14 +60,15 @@ func main() {
 	}
 }
 
-// initRuntime 完成启动期接线(策略 fail-closed 加载 + 嵌入蓝图编译),返回
-// 运行期 app。stdio MCP 主循环与 ui 子命令共用同一条初始化路径。
+// initRuntime does the startup wiring (fail-closed policy load + embedded blueprint
+// compilation) and returns the runtime app. The stdio MCP loop and the ui subcommand
+// share this single init path.
 func initRuntime() (*app, error) {
-	// 单一事实源:启动时读 shared/policy.toml 并接线(fail-closed)。
+	// Single source of truth: read shared/policy.toml and wire it at startup (fail-closed).
 	if err := applyPolicy(); err != nil {
 		return nil, err
 	}
-	// 注册表:嵌入数据启动期编译,缺一即 panic(fail-closed)。
+	// Registry: embedded data is compiled at startup; anything missing panics (fail-closed).
 	reg, err := newRegistry(blueprint.MustLoad(EmbeddedBlueprints()))
 	if err != nil {
 		return nil, err
@@ -74,24 +76,27 @@ func initRuntime() (*app, error) {
 	return newApp(reg), nil
 }
 
-// app 聚合服务器运行期状态:编译注册表 + plan store。handler 经 newServer 注入
-// app 而非依赖包级全局,测试可构造独立 app。
+// app holds the server's runtime state: the compiled registry plus the plan store.
+// Handlers get app via newServer rather than a package global, so tests can build an
+// isolated app.
 type app struct {
 	reg        *registry
 	plans      *planStore
-	outputDirs []string // policy.Blueprints.OutputDirs 的运行时镜像
-	reloadSvcs []string // policy.Blueprints.ReloadServices 的运行时镜像
-	// execCmd 是 apply/remove 触发子进程的注入缝;默认经 os/exec.CommandContext
-	// 直发 argv,测试替换为假实现避免真实系统调用。
+	outputDirs []string // runtime mirror of policy.Blueprints.OutputDirs
+	reloadSvcs []string // runtime mirror of policy.Blueprints.ReloadServices
+	// execCmd is the seam for child processes triggered by apply/remove; the default
+	// runs argv via os/exec.CommandContext, and tests substitute a fake to avoid real
+	// system calls.
 	execCmd func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// newApp 从编译注册表构造 app;output_dirs / reload_services 在此同步读为边界。
+// newApp builds app from the compiled registry; output_dirs / reload_services are read
+// here as the boundary copies.
 func newApp(reg *registry) *app {
-	// 运行期重新读取策略(applyPolicy 保证已成功加载,这里不会失败)。
+	// Re-read policy at runtime (applyPolicy already ensured it loads, so this cannot fail).
 	p, err := policy.LoadOrDefault()
 	if err != nil {
-		// 不应到达:applyPolicy 已拒绝损坏策略。
+		// Unreachable: applyPolicy already refused a broken policy.
 		panic("blueprint: 策略加载失败(fail-closed): " + err.Error())
 	}
 	return &app{
@@ -109,17 +114,18 @@ func newApp(reg *registry) *app {
 	}
 }
 
-// applyPolicy 加载策略(缺失默认 fail-closed,development opt-in 才回退
-// Default)并完成接线:
-//  1. RegisterBlueprintsPostCheckSource 把 PostCheckCommands 注入 post_check
-//     白名单;2. WithPolicy(p) 注入主白名单/路径/超时;3. 失败(fail-closed)拒启。
+// applyPolicy loads policy (missing means fail-closed by default; only a development
+// opt-in falls back to Default) and wires it up:
+//  1. RegisterBlueprintsPostCheckSource injects PostCheckCommands into the post_check allowlist;
+//  2. WithPolicy(p) injects the main allowlist / paths / timeouts; 3. failure refuses to start.
 func applyPolicy() error {
 	p, err := policy.LoadOrDefault()
 	if err != nil {
 		return fmt.Errorf("policy load failed, refusing to start: %w", err)
 	}
 	policyAuditLogPath = p.Audit.LogPath
-	// 因 policy↔shellpolicy 循环依赖,注册只能放消费方 main,不可放 policy 包 init。
+	// policy↔shellpolicy is a cyclic dependency, so registration can only live in the
+	// consumer main, not in the policy package's init.
 	shellpolicy.RegisterBlueprintsPostCheckSource(func(pp *policy.Policy) []string {
 		return pp.Blueprints.PostCheckCommands
 	})
@@ -127,13 +133,14 @@ func applyPolicy() error {
 	return nil
 }
 
-// policyAuditLogPath 是启动期捕获的策略 [audit].log_path;审计落点若各写各的
-// 会让同一身份分裂进多条链,验证即断链,故统一走 resolveAuditPath 解析链。
+// policyAuditLogPath is policy [audit].log_path captured at startup; if audit targets
+// were resolved independently, one identity would split across several chains and
+// verification would break, so everything goes through resolveAuditPath.
 var policyAuditLogPath string
 
-// resolveAuditPath 解析审计日志落点:DAEDALUS_AUDIT_LOG_PATH 环境变量优先,
-// 其次策略 [audit].log_path,皆空则由 LogAudit 回退 DefaultLogPath()
-// (与 daedalus-shell 的 auditPath 同一链序)。
+// resolveAuditPath resolves the audit log path: DAEDALUS_AUDIT_LOG_PATH env first, then
+// policy [audit].log_path, and when both are empty LogAudit falls back to DefaultLogPath()
+// (same precedence as daedalus-shell's auditPath).
 func resolveAuditPath() string {
 	if v := os.Getenv(audit.EnvLogPath); v != "" {
 		return v
@@ -141,7 +148,7 @@ func resolveAuditPath() string {
 	return policyAuditLogPath
 }
 
-// isCleanShutdown 判定"正常结束"(与 daedalus-pkg/fs 同款)。
+// isCleanShutdown decides "normal end" (same as daedalus-pkg/fs).
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -171,7 +178,7 @@ func textResult(text string) *mcp.CallToolResult {
 	}
 }
 
-// jsonResult 把 v 序列化为 JSON 文本(indent=2,不转义 HTML,与 py json.dumps 对齐)。
+// jsonResult serializes v to JSON text (indent=2, no HTML escaping, matching py json.dumps).
 func jsonResult(v any) *mcp.CallToolResult {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

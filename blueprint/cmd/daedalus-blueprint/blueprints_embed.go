@@ -1,9 +1,11 @@
-// Package main 的 blueprints_embed.go:把 6 个蓝图数据编入二进制。
+// blueprints_embed.go embeds the six blueprint data directories into the binary.
 //
-// go:embed 不能引用模块目录之外的文件(`../..` 越界与符号链接均被工具链拒绝),
-// 而蓝图源码侧在 blueprint Go 模块之外;故构建期经 `just blueprint-embed`
-// (rsync)复制到本目录 blueprints/ 再嵌入。复制产物不入库,源码侧仍是唯一事实源。
-// `all:blueprints/*` 剥掉前缀后根下即 6 个蓝图目录,与 registry.Load 期望一致。
+// go:embed cannot reference files outside the module directory (`../..` paths and
+// symlinks are rejected by the toolchain), and the blueprint source lives outside the
+// blueprint Go module; `just blueprint-embed` therefore rsyncs it into blueprints/
+// here before embedding. The copy is not committed — the source tree is still the only
+// source of truth. `all:blueprints/*` leaves the six blueprint dirs at the FS root,
+// which is what registry.Load expects.
 package main
 
 import (
@@ -13,16 +15,16 @@ import (
 	"strings"
 )
 
-// embeddedBlueprints 是嵌入的蓝图数据 FS(根为 blueprints 目录)。
+// embeddedBlueprints is the embedded blueprint data FS (root is the blueprints dir).
 //
 //go:embed all:blueprints/*
 var embeddedBlueprints embed.FS
 
-// embeddedRoot 是去掉 blueprints 前缀后的蓝图 FS(根下即 6 个蓝图目录)。
-// 包级变量按依赖序初始化,先于任何 init 运行。
+// embeddedRoot is the blueprint FS with the blueprints/ prefix stripped (six blueprint
+// dirs at the root). Package-level vars initialize in dependency order, before any init runs.
 var embeddedRoot fs.FS = mustSubFS(embeddedBlueprints, "blueprints")
 
-// knownBlueprintIDs 是 v1 出厂自带的 6 个蓝图 id(fail-closed 校验清单)。
+// knownBlueprintIDs is the six blueprint ids shipped out of the box (the fail-closed check list).
 var knownBlueprintIDs = []string{
 	"haproxy-backend",
 	"nginx-reverse-proxy",
@@ -32,8 +34,8 @@ var knownBlueprintIDs = []string{
 	"redis-acl",
 }
 
-// requiredBlueprintFiles 是每个蓝图目录必须齐全的必需文件;其余文件
-// (README.md 等)同样被嵌入,但不参与必需性校验。
+// requiredBlueprintFiles are the files every blueprint dir must have; other files
+// (README.md etc.) are embedded too but are not part of the completeness check.
 var requiredBlueprintFiles = []string{
 	"manifest.json",
 	"schema.json",
@@ -41,9 +43,10 @@ var requiredBlueprintFiles = []string{
 	"post_check.sh",
 }
 
-// init 做嵌入数据的完整性校验(fail-closed):6 个已知蓝图 id × 4 必需文件全在位,
-// 任一缺失即 panic(信息含缺失的蓝图名与文件名)。启动期校验而非编译期
-// (`//go:embed` 只在 build 阶段匹配目录);panic 优于静默降级。
+// init verifies the embedded data is complete (fail-closed): all six known blueprint ids
+// × four required files present, any miss panics (message names the blueprint and file).
+// It has to run at startup rather than compile time (`//go:embed` only matches dirs at
+// build stage); panic beats silent degradation.
 func init() {
 	var missing []string
 	for _, id := range knownBlueprintIDs {
@@ -60,7 +63,8 @@ func init() {
 	}
 }
 
-// mustSubFS 用 fs.Sub 剥掉嵌入 FS 的 blueprints 前缀;失败属不可恢复的初始化事故,直接 panic(fail-closed)。
+// mustSubFS strips the blueprints/ prefix with fs.Sub; a failure is an unrecoverable
+// init incident, so it panics (fail-closed).
 func mustSubFS(fsys fs.FS, dir string) fs.FS {
 	sub, err := fs.Sub(fsys, dir)
 	if err != nil {
@@ -69,7 +73,7 @@ func mustSubFS(fsys fs.FS, dir string) fs.FS {
 	return sub
 }
 
-// EmbeddedBlueprints 返回嵌入的蓝图 FS,供 internal/blueprint 的 registry.Load / MustLoad 消费。
+// EmbeddedBlueprints returns the embedded blueprint FS for the SDK's blueprint.Load / MustLoad.
 func EmbeddedBlueprints() fs.FS {
 	return embeddedRoot
 }

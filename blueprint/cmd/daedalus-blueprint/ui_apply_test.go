@@ -1,10 +1,10 @@
 package main
 
-// ui_apply_test.go —— 应用页(POST /api/apply)与 diff 解析的测试。
+// ui_apply_test.go — tests for the apply page (POST /api/apply) and diff parsing.
 //
-// 应用是危险动作:服务端只认 confirm_token(前端"我理解"勾选纯属 UX),
-// 过期由服务端按 plan store 里的 Token.Expires 判,令牌单次有效且响应不回声
-// 令牌值。
+// Applying is a dangerous action: the server trusts only confirm_token (the front-end "I
+// understand" checkbox is pure UX), expiry is decided server-side from Token.Expires in
+// the plan store, the token is single-use, and the response never echoes the token value.
 
 import (
 	"context"
@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// renderViaUI 走一次真实 POST /api/render,返回 render 片段、plan_id 与令牌。
-// 输出目录与路径模板改到临时目录,避免真的往 /etc/nginx 安装配置。
+// renderViaUI runs one real POST /api/render and returns the render fragment, plan_id and token.
+// The output dir and path template point at a temp dir so nothing is really installed to /etc/nginx.
 func renderViaUI(t *testing.T, s *uiServer, a *app) (body, planID, token string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -37,14 +37,14 @@ func renderViaUI(t *testing.T, s *uiServer, a *app) (body, planID, token string)
 	return body, planID, token
 }
 
-// TestUIApply_ServerOnlyTrustsToken 未勾选前端确认框不影响服务端:服务端只认
-// confirm_token(勾选是 UX,不是授权)。
+// TestUIApply_ServerOnlyTrustsToken: not ticking the front-end confirm box does not affect
+// the server — it trusts only confirm_token (the tick is UX, not authorization).
 func TestUIApply_ServerOnlyTrustsToken(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
 	_, planID, token := renderViaUI(t, s, a)
 
-	// 请求体里没有任何"我已确认"字段。
+	// The request body carries no "I confirmed" field at all.
 	body := postJSON(t, s, "/api/apply", map[string]string{
 		"name": "nginx-vhost", "plan_id": planID, "confirm_token": token,
 	})
@@ -53,8 +53,8 @@ func TestUIApply_ServerOnlyTrustsToken(t *testing.T) {
 	}
 }
 
-// TestUIApply_ExpiredTokenRejected 过期 plan(token 的 Expires 调到过去)→
-// 403 且文案要求"回到预览重新渲染"。
+// TestUIApply_ExpiredTokenRejected: an expired plan (Expires moved into the past) → 403
+// whose copy tells the operator to go back to the preview and re-render.
 func TestUIApply_ExpiredTokenRejected(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -76,13 +76,13 @@ func TestUIApply_ExpiredTokenRejected(t *testing.T) {
 	if !strings.Contains(body, "请回到预览重新渲染") {
 		t.Errorf("403 片段应指回预览页重新渲染: %s", body)
 	}
-	// 过期时不得再渲染可提交的应用表单。
+	// An expired token must not render a submittable apply form.
 	if strings.Contains(body, `id="apply-form"`) {
 		t.Errorf("过期后不应再渲染应用表单")
 	}
 }
 
-// TestUIApply_Success 正确令牌 → 返回片段含 tx_id / post_check_ok / reload_ok。
+// TestUIApply_Success: a valid token → the fragment carries tx_id / post_check_ok / reload_ok.
 func TestUIApply_Success(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -99,13 +99,14 @@ func TestUIApply_Success(t *testing.T) {
 	if !strings.Contains(body, `<span class="yes">true</span>`) {
 		t.Errorf("post_check_ok/reload_ok 应显示 true")
 	}
-	// 令牌已消费:成功后片段里不再保留 hidden 令牌。
+	// The token is consumed: the fragment no longer keeps the hidden token after success.
 	if strings.Contains(body, `name="confirm_token"`) {
 		t.Errorf("apply 成功后不应再下发 confirm_token")
 	}
 }
 
-// TestUIApply_TokenSingleUse 同一 token 第二次 → 失败,且响应不回声令牌值。
+// TestUIApply_TokenSingleUse: the same token a second time → fails, and the response does
+// not echo the token value.
 func TestUIApply_TokenSingleUse(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -125,7 +126,7 @@ func TestUIApply_TokenSingleUse(t *testing.T) {
 	}
 }
 
-// TestUIApply_UnknownPlan plan store 里没有(进程重启)→ 403 且提示重新渲染。
+// TestUIApply_UnknownPlan: not in the plan store (process restarted) → 403 asking to re-render.
 func TestUIApply_UnknownPlan(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -137,8 +138,9 @@ func TestUIApply_UnknownPlan(t *testing.T) {
 	}
 }
 
-// TestParseUnifiedDiff 钉 diff 解析:紧凑形态填行号、+ 行无旧行号、
-// `\ No newline at end of file` 保留可读、空 diff 视为新文件全为新增。
+// TestParseUnifiedDiff pins diff parsing: the compact shape fills line numbers, `+` lines
+// have no old number, `\ No newline at end of file` stays readable, and an empty diff is
+// all additions for a new file.
 func TestParseUnifiedDiff(t *testing.T) {
 	lines := parseUnifiedDiff("  keep\n- old\n+ new\n\\ No newline at end of file")
 	if len(lines) != 4 {
@@ -157,7 +159,7 @@ func TestParseUnifiedDiff(t *testing.T) {
 		t.Errorf(`"\ No newline" 标记行必须保留可读: %+v`, lines[3])
 	}
 
-	// 标准 unified diff(hunk 头)也支持:行号按 hunk 头重置。
+	// Standard unified diff (hunk headers) is supported too: line numbers reset per hunk header.
 	std := parseUnifiedDiff("@@ -10,2 +10,3 @@\n ctx\n-old\n+new")
 	if len(std) != 4 || std[0].Class != "hunk" {
 		t.Fatalf("hunk 头解析错: %+v", std)

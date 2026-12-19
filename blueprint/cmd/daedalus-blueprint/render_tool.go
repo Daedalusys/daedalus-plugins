@@ -1,16 +1,17 @@
 package main
 
-// render_tool.go —— blueprint_render 工具。
+// render_tool.go — the blueprint_render tool.
 //
-// 流程:schema 校验 → 明文 secret 检测 → 路径模板 {param} 替换 → 目标路径
-// 越界校验 → 配置模板渲染(missingkey=error)→ 行级 diff → plan_id +
-// confirm_token → 返回并把 plan 存入进程内 plan store 供 apply/status 取用。
-// 每次调用在 handleRender choke point 落恰一条审计(只记入参摘要,渲染内容
-// 与参数值不进链)。
+// Flow: schema validation → plaintext secret detection → path template {param}
+// substitution → target path escape check → config template render (missingkey=error) →
+// line diff → plan_id + confirm_token → return and store the plan in the in-process plan
+// store for apply/status.
+// Each call writes exactly one audit entry at the handleRender choke point (input
+// summary only; rendered content and parameter values never enter the chain).
 //
-// nginx `$var` 隐患:Go text/template 只用 `{{…}}` 识别动作,`$host` 与 postgres
-// 的 `$$` dollar-quoting、`$1` 反向引用都不被当作变量,missingkey=error 下原文
-// 原样保留——故渲染层无需任何 `$` 转义。
+// nginx `$var` caveat: Go text/template only treats `{{…}}` as an action, so `$host`,
+// postgres `$$` dollar-quoting and `$1` back-references are not variables and survive
+// missingkey=error verbatim — no `$` escaping is needed in the render layer.
 
 import (
 	"bytes"
@@ -60,8 +61,9 @@ func registerRenderTool(server *mcp.Server, a *app) {
 	}, handleRender(a))
 }
 
-// handleRender 是 blueprint_render 的 MCP 入口:业务判定与审计都在 renderOnce,
-// 这里只把结局格式化为 MCP 结果形态(UI 子命令复用 renderOnce,不走本函数)。
+// handleRender is the MCP entry for blueprint_render: the decision logic and audit
+// both live in renderOnce; this only shapes the outcome into an MCP result (the UI
+// subcommand reuses renderOnce, not this function).
 func handleRender(a *app) func(context.Context, *mcp.CallToolRequest, renderIn) (*mcp.CallToolResult, any, error) {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in renderIn) (*mcp.CallToolResult, any, error) {
 		out, outcome, cause := renderOnce(a, in)
@@ -75,12 +77,15 @@ func handleRender(a *app) func(context.Context, *mcp.CallToolRequest, renderIn) 
 	}
 }
 
-// renderOnce 是 blueprint_render 的业务判定 + 审计 choke point 主体:每次调用
-// 恰落一条链。args 只记录入参摘要(name,成功时补 plan_id 与"需确认令牌"事实),
-// 渲染内容与参数值——可能内嵌 secret:// 引用或敏感输入——一律严禁进链。
-// 入参 / schema / 白名单 / 模板校验拒绝记 denied,序列化故障记 error。
+// renderOnce is the decision + audit choke point body of blueprint_render: exactly one
+// chain entry per call. args records only the input summary (name, plus plan_id and the
+// "confirm needed" fact on success); rendered content and parameter values — which may
+// embed secret:// references or sensitive input — never enter the chain.
+// Input / schema / allowlist / template validation rejections record denied, a
+// serialization fault records error.
 //
-// UI 子命令与 MCP handler 共用本函数,两条入口的审计口径因此不会漂移。
+// The UI subcommand and the MCP handler share this function, so their audit
+// accounting cannot drift.
 func renderOnce(a *app, in renderIn) (renderOut, string, error) {
 	out, outcome, cause := planBlueprint(a, in)
 	args := map[string]any{"name": in.Name}
@@ -92,8 +97,8 @@ func renderOnce(a *app, in renderIn) (renderOut, string, error) {
 	return out, outcome, cause
 }
 
-// planBlueprint 是 render 的纯业务核心:校验 → 路径 → 模板渲染 → 行级 diff →
-// 生成 plan_id/confirm_token 并存入 plan store。不含审计、不产出 MCP 结果形态。
+// planBlueprint is render's pure business core: validate → path → template render →
+// line diff → generate plan_id/confirm_token and store the plan. No audit, no MCP shape.
 func planBlueprint(a *app, in renderIn) (renderOut, string, error) {
 	cb, ok := a.reg.get(in.Name)
 	if !ok {
@@ -104,8 +109,9 @@ func planBlueprint(a *app, in renderIn) (renderOut, string, error) {
 		return renderOut{}, "denied", fmt.Errorf("params 解析失败: %v", err)
 	}
 
-	// 明文 secret 检测(fail-closed,先于 schema:安全语义错误优先于
-	// 格式细节错误,且明文密码即便侥幸过 schema pattern 也必须在此被拒)。
+	// Plaintext secret check (fail-closed, before schema: a security-meaning failure
+	// outranks a format-detail failure, so a plaintext password is refused here even if it
+	// somehow passes the schema pattern).
 	if err := detectPlaintextSecrets(params); err != nil {
 		return renderOut{}, "denied", err
 	}
@@ -156,16 +162,17 @@ func planBlueprint(a *app, in renderIn) (renderOut, string, error) {
 		TargetPath:      target,
 		ConfirmToken:    tok.Token,
 	}
-	// renderOut 全为字符串字段,序列化事实不可失败;保留探测只为让审计结局
-	// 在理论故障下仍是 error 而非 success。
+	// renderOut is all string fields, so serialization cannot really fail; the probe is
+	// kept only so a theoretical fault still audits as error rather than success.
 	if _, err := json.Marshal(out); err != nil {
 		return renderOut{}, "error", err
 	}
 	return out, "success", nil
 }
 
-// normalizeParams 把任意 JSON 输入归一化为 map[string]any:params 以 any 接收,
-// 此处统一经 JSON round-trip 归一化并强制为对象形态(不接受数组/标量)。
+// normalizeParams turns arbitrary JSON input into map[string]any: params arrives as any,
+// so it is normalized via a JSON round-trip here and forced to object shape (arrays and
+// scalars are rejected).
 func normalizeParams(v any) (map[string]any, error) {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -178,12 +185,12 @@ func normalizeParams(v any) (map[string]any, error) {
 	return m, nil
 }
 
-// detectPlaintextSecrets 遍历 params,拒绝明文 secret:
-//   - 值以 secret:// 开头 → blueprint.ValidateSecretRef 校验格式;
-//   - 键名属 password 类且值为非 secret:// 开头的字符串 → 拒绝。
+// detectPlaintextSecrets walks params and rejects plaintext secrets:
+//   - a value starting with secret:// → blueprint.ValidateSecretRef checks the format;
+//   - a password-class key whose value is a string not starting with secret:// → reject.
 //
-// 明文绝不进入渲染结果与审计参数;secret:// 引用允许透传(真值解析推迟到
-// apply,且 apply 侧同样不把明文写进 audit)。
+// Plaintext never enters the rendered result or audit args; secret:// references pass
+// through (resolution is deferred to apply, and apply likewise never audits plaintext).
 func detectPlaintextSecrets(params map[string]any) error {
 	var problems []string
 	for k, v := range params {
@@ -193,7 +200,7 @@ func detectPlaintextSecrets(params map[string]any) error {
 		}
 		if strings.HasPrefix(s, "secret://") {
 			if err := blueprint.ValidateSecretRef(s); err != nil {
-				return err // 畸形引用本身即错误(格式防线)。
+				return err // a malformed reference is an error in itself (the format line of defence).
 			}
 			continue
 		}
@@ -217,8 +224,9 @@ func isPasswordClassKey(k string) bool {
 	return false
 }
 
-// renderPath 把 OutputPathTmpl 的 {param} 占位符用 data 替换;替换后残留的 "{"
-// 占位(模板引用了不存在的参数)→ error(fail-closed:绝不生成不可靠路径)。
+// renderPath substitutes the {param} placeholders in OutputPathTmpl from data; a "{"
+// left over after substitution (the template referenced an absent param) is an error
+// (fail-closed: never produce an unreliable path).
 func renderPath(tmpl string, data map[string]any) (string, error) {
 	out := tmpl
 	for {

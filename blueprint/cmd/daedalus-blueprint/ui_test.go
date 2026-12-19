@@ -1,10 +1,11 @@
 package main
 
-// ui_test.go —— `ui` 子命令(本地 Web UI)的 httptest 往返测试。
+// ui_test.go — httptest round-trip tests for the `ui` subcommand (local web UI).
 //
-// 测试直连 uiServer.handler(),不监听真端口;每个请求模拟一次"本机浏览器
-// 发起的同源请求"(RemoteAddr = 127.0.0.1、Host = 监听地址),四道防护各自
-// 的负向用例只破坏其中一道,证明该道门独立生效。
+// The tests call uiServer.handler() directly without listening on a port; each request
+// simulates a same-origin request from a local browser (RemoteAddr = 127.0.0.1, Host =
+// listen address), and each defence's negative case breaks only that one defence to prove
+// it works independently.
 
 import (
 	"context"
@@ -17,10 +18,10 @@ import (
 	"testing"
 )
 
-// uiTestAddr 是测试用的监听地址;Host 白名单与端口都从它派生。
+// uiTestAddr is the listen address used by tests; the Host allowlist and port derive from it.
 const uiTestAddr = "127.0.0.1:8787"
 
-// newTestUIServer 构造可直连 handler 的 uiServer(不绑定真端口)。
+// newTestUIServer builds a uiServer whose handler can be called directly (no real port bound).
 func newTestUIServer(t *testing.T) (*uiServer, *app) {
 	t.Helper()
 	a := newTestApp(t)
@@ -31,23 +32,24 @@ func newTestUIServer(t *testing.T) (*uiServer, *app) {
 	return s, a
 }
 
-// uiRequest 构造一个"来自本机浏览器"的请求。httptest 默认 RemoteAddr 是
-// 192.0.2.1:1234(非 loopback),不覆写就会被 RemoteAddr 门先拒。
+// uiRequest builds a request "from a local browser". httptest defaults RemoteAddr to
+// 192.0.2.1:1234 (not loopback), which the RemoteAddr gate would reject first if not overwritten.
 func uiRequest(method, target string, body io.Reader) *http.Request {
 	r := httptest.NewRequest(method, target, body)
 	r.RemoteAddr = "127.0.0.1:54321"
 	return r
 }
 
-// serve 把请求交给 handler 并返回响应记录器。
+// serve hands the request to the handler and returns the response recorder.
 func serve(s *uiServer, r *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	s.handler().ServeHTTP(rec, r)
 	return rec
 }
 
-// TestUIListRendersBlueprints 断言 GET / 返回 200 且列表页含全部蓝图 id 与
-// "管理的资源"列(来自 blueprint_inspect 的 output_path_template / reload_service)。
+// TestUIListRendersBlueprints asserts GET / returns 200 and the list page carries every
+// blueprint id plus the "managed resources" column (output_path_template / reload_service
+// from blueprint_inspect).
 func TestUIListRendersBlueprints(t *testing.T) {
 	s, a := newTestUIServer(t)
 
@@ -61,24 +63,24 @@ func TestUIListRendersBlueprints(t *testing.T) {
 			t.Errorf("列表页缺蓝图 id %q", id)
 		}
 	}
-	// "管理的资源"列:路径模板 + reload 服务名。
+	// "Managed resources" column: path template + reload service name.
 	if !strings.Contains(body, "/etc/nginx/conf.d/{domain}.conf") {
 		t.Errorf("列表页缺 output_path_template")
 	}
 	if !strings.Contains(body, "reload · nginx") {
 		t.Errorf("列表页缺 reload_service 列")
 	}
-	// 设计稿的假数据标记与骨架页脚必须已删除。
+	// The design draft's fake-data marker and skeleton footer must be gone.
 	if strings.Contains(body, "假数据") {
 		t.Errorf("正式页面不应残留 假数据 标记")
 	}
 }
 
-// TestUIListResourceColumnDegrades 单条 inspect 失败只让该行的资源列显示 "—",
-// 不许整页 500。
+// TestUIListResourceColumnDegrades: one inspect failure only makes that row's resources
+// column show "—" and must not 500 the page.
 func TestUIListResourceColumnDegrades(t *testing.T) {
 	s, _ := newTestUIServer(t)
-	// 模拟"逐条 inspect 失败":只让 nginx-vhost 这条取不到详情。
+	// Simulate "one inspect fails": only nginx-vhost fails to give detail.
 	orig := s.detailOf
 	s.detailOf = func(a *app, id string) (blueprintDetail, bool) {
 		if id == "nginx-vhost" {
@@ -94,13 +96,13 @@ func TestUIListResourceColumnDegrades(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "—") {
 		t.Errorf("资源列缺失时该显示 —")
 	}
-	// 其余行不受影响(整页没有因为一条失败而瘫痪)。
+	// The other rows are unaffected (one failure does not cripple the whole page).
 	if !strings.Contains(rec.Body.String(), "/etc/redis/daedalus/{user}.acl") {
 		t.Errorf("其它蓝图的资源列不应受单条失败影响")
 	}
 }
 
-// TestUIGuard_RejectsForeignHost 防护 1:Host 不在白名单(防 DNS rebinding)→ 403。
+// TestUIGuard_RejectsForeignHost defence 1: Host not in the allowlist (anti DNS rebinding) → 403.
 func TestUIGuard_RejectsForeignHost(t *testing.T) {
 	s, _ := newTestUIServer(t)
 	rec := serve(s, uiRequest("GET", "http://evil.example.com/", nil))
@@ -112,7 +114,7 @@ func TestUIGuard_RejectsForeignHost(t *testing.T) {
 	}
 }
 
-// TestUIGuard_RejectsNonLoopbackRemoteAddr 防护 4:RemoteAddr 非 loopback → 403。
+// TestUIGuard_RejectsNonLoopbackRemoteAddr defence 4: RemoteAddr not loopback → 403.
 func TestUIGuard_RejectsNonLoopbackRemoteAddr(t *testing.T) {
 	s, _ := newTestUIServer(t)
 	r := uiRequest("GET", "http://127.0.0.1:8787/", nil)
@@ -123,8 +125,8 @@ func TestUIGuard_RejectsNonLoopbackRemoteAddr(t *testing.T) {
 	}
 }
 
-// TestUIGuard_PostRequiresCustomHeader 防护 2:POST /api/* 缺 X-Daedalus-Ui → 403;
-// 带上该头才放行(跨站表单无法设置自定义头)。
+// TestUIGuard_PostRequiresCustomHeader defence 2: POST /api/* without X-Daedalus-Ui → 403;
+// only with the header does it pass (a cross-site form cannot set a custom header).
 func TestUIGuard_PostRequiresCustomHeader(t *testing.T) {
 	s, a := newTestUIServer(t)
 	a.execCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) { return nil, nil }
@@ -142,7 +144,7 @@ func TestUIGuard_PostRequiresCustomHeader(t *testing.T) {
 	}
 }
 
-// TestUIGuard_RejectsCrossSiteOrigin 防护 3:POST 带跨站 Origin → 403。
+// TestUIGuard_RejectsCrossSiteOrigin defence 3: POST with a cross-site Origin → 403.
 func TestUIGuard_RejectsCrossSiteOrigin(t *testing.T) {
 	s, _ := newTestUIServer(t)
 	payload := `{"name":"nginx-vhost","params":{"domain":"example.com"}}`
@@ -154,7 +156,7 @@ func TestUIGuard_RejectsCrossSiteOrigin(t *testing.T) {
 		t.Fatalf("跨站 Origin 应 403, 得到 %d", rec.Code)
 	}
 
-	// 同源 Origin 放行。
+	// A same-origin Origin passes.
 	r2 := uiRequest("POST", "http://127.0.0.1:8787/api/render", strings.NewReader(payload))
 	r2.Header.Set("X-Daedalus-Ui", "1")
 	r2.Header.Set("Origin", "http://127.0.0.1:8787")
@@ -163,8 +165,8 @@ func TestUIGuard_RejectsCrossSiteOrigin(t *testing.T) {
 	}
 }
 
-// TestParseListenListenAddr 钉 --listen 的口径:默认 127.0.0.1:8787、off 关闭、
-// 非 loopback 拒绝启动。
+// TestParseListenListenAddr pins the --listen rules: default 127.0.0.1:8787, off disables,
+// non-loopback refuses to start.
 func TestParseListenListenAddr(t *testing.T) {
 	cases := []struct {
 		in      string
@@ -196,12 +198,12 @@ func TestParseListenListenAddr(t *testing.T) {
 	}
 }
 
-// TestUIRenderFragment 断言 POST /api/render 返回的片段含 plan_id、目标路径、
-// 至少一条 + 与一条 - 的 diff 行。
+// TestUIRenderFragment asserts the POST /api/render fragment carries plan_id, the target
+// path, and at least one + and one - diff line.
 func TestUIRenderFragment(t *testing.T) {
 	s, a := newTestUIServer(t)
-	// 预置一个旧目标文件,让 diff 同时出现 + 与 -;输出目录改到临时目录,
-	// 避免真的往 /etc/nginx 里安装配置(registry 是每个测试独立构造的)。
+	// Seed an existing target file so the diff shows both + and -; the output dir points at
+	// a temp dir to avoid installing into /etc/nginx (the registry is per-test).
 	dir := t.TempDir()
 	target := dir + "/example.com.conf"
 	if err := os.WriteFile(target, []byte("placeholder {\n    listen 8080;\n}\n"), 0o644); err != nil {
@@ -213,7 +215,7 @@ func TestUIRenderFragment(t *testing.T) {
 
 	body := postJSON(t, s, "/api/render", map[string]any{
 		"name": "nginx-vhost",
-		// 表单提交的是字符串原值,类型由服务端按 schema 归一化。
+		// The form submits raw string values; the server normalizes types per the schema.
 		"params": map[string]string{"domain": "example.com", "ssl": "on", "listen_ports": "80, 443"},
 	})
 	if !strings.Contains(body, "plan_id") {
@@ -228,15 +230,16 @@ func TestUIRenderFragment(t *testing.T) {
 	if !strings.Contains(body, `class="ln del"`) {
 		t.Errorf("片段缺删除行 (-): %s", body)
 	}
-	// confirm_token 只允许出现在 <form> 的 hidden 字段里。
+	// confirm_token may appear only in the <form>'s hidden field.
 	assertTokenOnlyInHidden(t, body)
 }
 
-// TestUIRenderFragmentNewFile 目标文件尚不存在时,blueprint_render 返回空 diff;
-// UI 必须按"新建文件"展示为全部新增行(设计稿的新建文件视图),而不是空白差异。
+// TestUIRenderFragmentNewFile: when the target file does not exist yet, blueprint_render
+// returns an empty diff; the UI must show it as "new file" with all lines added (the
+// design's new-file view), not as an empty diff.
 func TestUIRenderFragmentNewFile(t *testing.T) {
 	s, a := newTestUIServer(t)
-	dir := t.TempDir() // 空目录:目标文件不存在
+	dir := t.TempDir() // empty dir: the target file does not exist
 	a.outputDirs = []string{dir}
 	cb, _ := a.reg.get("nginx-vhost")
 	cb.Blueprint.OutputPathTmpl = dir + "/{domain}.conf"
@@ -259,8 +262,8 @@ func TestUIRenderFragmentNewFile(t *testing.T) {
 	}
 }
 
-// TestUIRenderErrorKeepsValues 渲染失败:HTTP 200 + 片段含 role="alert",
-// 且用户已填的值被保留(不清空表单)。
+// TestUIRenderErrorKeepsValues: a render failure is HTTP 200 + a fragment with
+// role="alert", and the values the user typed are kept (the form is not cleared).
 func TestUIRenderErrorKeepsValues(t *testing.T) {
 	s, _ := newTestUIServer(t)
 	body := postJSONStatus(t, s, "/api/render", map[string]any{
@@ -275,13 +278,13 @@ func TestUIRenderErrorKeepsValues(t *testing.T) {
 	}
 }
 
-// postJSON 以同源 POST 提交 JSON,断言 200 并返回响应体。
+// postJSON submits JSON as a same-origin POST, asserts 200 and returns the response body.
 func postJSON(t *testing.T, s *uiServer, path string, payload any) string {
 	t.Helper()
 	return postJSONStatus(t, s, path, payload, http.StatusOK)
 }
 
-// postJSONStatus 以同源 POST 提交 JSON,断言状态码并返回响应体。
+// postJSONStatus submits JSON as a same-origin POST, asserts the status code and returns the body.
 func postJSONStatus(t *testing.T, s *uiServer, path string, payload any, wantStatus int) string {
 	t.Helper()
 	data, err := json.Marshal(payload)
@@ -298,9 +301,9 @@ func postJSONStatus(t *testing.T, s *uiServer, path string, payload any, wantSta
 	return rec.Body.String()
 }
 
-// assertTokenOnlyInHidden 断言响应体里任何 confirm_token 值都只出现在
-// <input type="hidden"> 的 value 属性里:不在 data-* 属性、不在内联 <script>、
-// 不在 localStorage 相关文本中。
+// assertTokenOnlyInHidden asserts every confirm_token value in the response appears only
+// in an <input type="hidden"> value attribute: not in data-* attributes, not in inline
+// <script>, not in localStorage.
 func assertTokenOnlyInHidden(t *testing.T, body string) {
 	t.Helper()
 	if strings.Contains(body, "data-confirm") {
@@ -329,12 +332,12 @@ func assertTokenOnlyInHidden(t *testing.T, body string) {
 	}
 }
 
-// hiddenTokenValues 抽取所有 name="confirm_token" 的 hidden input 的 value。
+// hiddenTokenValues extracts the value of every hidden input named confirm_token.
 func hiddenTokenValues(body string) []string {
 	return hiddenInputValues(body, "confirm_token")
 }
 
-// hiddenInputValues 抽取所有指定名字的 <input type="hidden"> 的 value。
+// hiddenInputValues extracts the value of every <input type="hidden"> with the given name.
 func hiddenInputValues(body, name string) []string {
 	var out []string
 	for _, seg := range strings.Split(body, "<input")[1:] {
@@ -350,7 +353,7 @@ func hiddenInputValues(body, name string) []string {
 	return out
 }
 
-// hiddenInputValue 取第一个指定名字的 hidden input 的 value。
+// hiddenInputValue returns the first hidden input value with the given name.
 func hiddenInputValue(body, name string) string {
 	if v := hiddenInputValues(body, name); len(v) > 0 {
 		return v[0]
@@ -358,7 +361,7 @@ func hiddenInputValue(body, name string) string {
 	return ""
 }
 
-// inlineScripts 把所有 <script>…</script> 的内容拼起来。
+// inlineScripts concatenates the content of every <script>…</script>.
 func inlineScripts(body string) string {
 	var b strings.Builder
 	for i := 0; ; {
@@ -381,8 +384,8 @@ func inlineScripts(body string) string {
 	}
 }
 
-// attrValue 从标签文本里取 attr="…" 的值(测试专用,足够覆盖 html/template
-// 的转义输出)。
+// attrValue takes the attr="…" value out of a tag's text (test-only, sufficient for
+// html/template's escaped output).
 func attrValue(tag, attr string) string {
 	key := attr + `="`
 	i := strings.Index(tag, key)
