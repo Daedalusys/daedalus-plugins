@@ -1,9 +1,11 @@
-// service.list 工具的实现面:过滤模式校验 + systemctl list-units 直发 +
-// UNIT/LOAD/ACTIVE/SUB 前四列解析。工具注册仍在 main.go 的 newServer;本文件
-// 与 main.go 同包,分担使两文件都稳居 250 纯 LOC 上限之下。
+// service.list implementation: filter-pattern validation, direct
+// systemctl list-units execution, and parsing of the UNIT/LOAD/ACTIVE/SUB
+// columns. Tool registration stays in main.go's newServer; splitting this file
+// from main.go keeps both well under the 250 pure LOC ceiling.
 //
-// 安全边界与 service.query 同源:过滤模式先经白名单字符类 + 遍历检查(argv
-// 构造前 fail-closed 拒绝),再经 os/exec argv 直发,绝不经过 sh -c。
+// Security boundary matches service.query: the filter pattern passes the
+// whitelist character class and traversal check (fail-closed rejection before
+// argv construction), then runs through os/exec with direct argv, never sh -c.
 package main
 
 import (
@@ -20,18 +22,20 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// serviceListIn 对应 service.list(filter: str = "*")。Filter 用 *string 区分
-// "客户端未提供"(nil → 默认值 "*")与"显式传空串"(→ 拒绝)。
+// serviceListIn maps service.list(filter: str = "*"). Filter uses *string to
+// distinguish "not supplied by the client" (nil → default "*") from
+// "explicitly empty string" (→ rejected).
 type serviceListIn struct {
 	Filter *string `json:"filter"`
 }
 
-// listFilterAll 是过滤模式的通配缺省值:filter 等于它时不追加过滤参数
-// (systemctl 默认即列全部)。
+// listFilterAll is the wildcard default filter: when filter equals it, no
+// filter argument is appended (systemctl lists everything by default).
 const listFilterAll = "*"
 
-// handleServiceList 是 service.list 的审计入口:filter 校验拒绝 denied,
-// systemctl 故障 error,其余 success。args 仅在客户端显式提供 filter 时记录。
+// handleServiceList is the audit entry point for service.list: filter
+// validation rejection maps to denied, systemctl failure to error, and the
+// rest to success. args record filter only when explicitly supplied.
 func handleServiceList(ctx context.Context, _ *mcp.CallToolRequest, in serviceListIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := serviceListResult(ctx, in)
 	args := map[string]any{}
@@ -56,17 +60,21 @@ func serviceListResult(ctx context.Context, in serviceListIn) (*mcp.CallToolResu
 	if err != nil {
 		return raisedError(toolName, err), "error", err
 	}
-	// 每次成功的 service.list 调用写**一条**条目(不分单元):Name=生效过滤模式
-	// (缺省即 "*"),载荷=回包同一份 []ServiceState 数组 JSON。best-effort,
-	// 写失败只落 stderr,不改工具返回值。
+	// Each successful service.list call writes one entry (not per unit):
+	// Name = effective filter (default "*"), payload = the same []ServiceState
+	// JSON returned in the response. Best effort: write failures only go to
+	// stderr and never change the tool result.
 	recordServiceState(filter, states)
 	return jsonResult(states), "success", nil
 }
 
-// validateListFilter 校验列表过滤模式。放行:字面 "*"(语义为不过滤)或匹配
-// 单元名白名单字符类且不含 ".." 遍历的模式——glob 元字符、路径分隔符、空白、
-// 非 ASCII、空字节天然被字符类拒掉,非法模式永不抵达 argv,也就没有 shell glob
-// 展开或 systemctl 端语义逃逸的通道。filter 是模式而非单元名,故不做后缀补全。
+// validateListFilter validates the list filter pattern. Allowed: the literal
+// "*" (meaning no filter) or a pattern matching the unit-name whitelist
+// character class without ".." traversal — glob metacharacters, path
+// separators, whitespace, non-ASCII, and NUL bytes are naturally rejected by
+// the character class, so invalid patterns never reach argv and cannot trigger
+// shell glob expansion or systemctl-side semantic escapes. filter is a pattern,
+// not a unit name, so no suffix completion is applied.
 func validateListFilter(filter string) error {
 	if filter == "" {
 		return errors.New("filter 不能为空")
@@ -83,9 +91,10 @@ func validateListFilter(filter string) error {
 	return nil
 }
 
-// runSystemctlList argv 直发执行 `systemctl list-units ... [filter]`(绝不经过
-// sh -c);filter 为 "*" 时省略过滤参数。结果按单元名显式升序排序——输出确定性
-// 不依赖 systemctl 自身的排序行为。
+// runSystemctlList runs `systemctl list-units ... [filter]` with direct argv
+// (never sh -c); when filter is "*", the filter argument is omitted. Results
+// are explicitly sorted by unit name so deterministic output does not depend on
+// systemctl's own ordering.
 func runSystemctlList(ctx context.Context, filter string) ([]objectmodel.ServiceState, error) {
 	execCtx, cancel := context.WithTimeout(ctx, systemctlTimeout)
 	defer cancel()
@@ -96,8 +105,8 @@ func runSystemctlList(ctx context.Context, filter string) ([]objectmodel.Service
 	}
 
 	cmd := exec.CommandContext(execCtx, systemctlBinary, args...)
-	// stdin 置空(→ /dev/null):服务器 stdin 是 JSON-RPC 帧流,
-	// 子进程若继承管道会吞掉未读的协议数据。
+	// Nil stdin (→ /dev/null): the server's stdin is the JSON-RPC frame stream,
+	// and a child inheriting the pipe would swallow unread protocol data.
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -113,10 +122,13 @@ func runSystemctlList(ctx context.Context, filter string) ([]objectmodel.Service
 	return states, nil
 }
 
-// parseListUnits 解析 list-units 的行输出:UNIT 列可能带 systemd 状态字形前缀
-// (●/*/× 等),故不数固定列号,而是定位"首个匹配单元名字符类且以 .service
-// 结尾的字段",字形前缀与对齐空格都被天然跳过;匹配不到单元名的行静默跳过。
-// Properties 键与 service.query 白名单同名,DesiredState 恒空(观测态无期望)。
+// parseListUnits parses list-units output lines: the UNIT column may carry a
+// systemd status glyph prefix (●/*/×, etc.), so instead of fixed column
+// indices it locates the first field matching the unit-name character class and
+// ending in .service, naturally skipping glyphs and alignment spaces; lines
+// without a unit name are silently skipped. Properties keys match the
+// service.query whitelist, and DesiredState is always empty (observation has no
+// desired state).
 func parseListUnits(out string) []objectmodel.ServiceState {
 	states := []objectmodel.ServiceState{}
 	for _, line := range strings.Split(out, "\n") {

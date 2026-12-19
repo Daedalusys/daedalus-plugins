@@ -1,5 +1,6 @@
-// manifest 一致性测试:清单声明的工具与权限必须与二进制实际行为逐项相等,
-// 且源码里不得出现任何写/建/删符号(只读铁律的本地闸)。
+// Manifest consistency tests: declared tools and permissions must match actual
+// binary behavior item by item, and no write/create/delete symbols may appear
+// in source (local gate for the read-only rule).
 package main
 
 import (
@@ -14,7 +15,7 @@ import (
 
 const manifestRelPath = "../../daedalus.plugin.json"
 
-// loadManifest 读取并解析本插件 manifest。
+// loadManifest reads and parses this plugin's manifest.
 func loadManifest(t *testing.T) *plugin.Manifest {
 	t.Helper()
 	data, err := os.ReadFile(manifestRelPath)
@@ -28,7 +29,8 @@ func loadManifest(t *testing.T) *plugin.Manifest {
 	return m
 }
 
-// TestManifestValid 断言 id 文法合法且整份清单通过 SDK 校验。
+// TestManifestValid asserts the id grammar is valid and the whole manifest
+// passes SDK validation.
 func TestManifestValid(t *testing.T) {
 	m := loadManifest(t)
 	if m.ID != "daedalus.snapshot" {
@@ -42,7 +44,7 @@ func TestManifestValid(t *testing.T) {
 	}
 }
 
-// TestManifestMatchesBinary 断言 tools/list 与 manifest.tools 集合相等。
+// TestManifestMatchesBinary asserts tools/list equals the manifest.tools set.
 func TestManifestMatchesBinary(t *testing.T) {
 	m := loadManifest(t)
 	session, ctx := connectSession(t)
@@ -66,9 +68,11 @@ func TestManifestMatchesBinary(t *testing.T) {
 	}
 }
 
-// TestManifestPermissionsMatchCode 断言 permissions.run 恰好等于候选表并集:
-// 多声明会无谓放大沙箱授权面,少声明则沙箱内实际 exec 被拦、工具永久不可用。
-// read/write 恒空(本插件不读任何文件内容,更不写)。
+// TestManifestPermissionsMatchCode asserts permissions.run is exactly the union
+// of candidate lists: over-declaring needlessly widens the sandbox grant
+// surface, while under-declaring blocks real exec in the sandbox and leaves
+// tools permanently unusable. read/write are always empty (this plugin reads no
+// file contents and writes nothing).
 func TestManifestPermissionsMatchCode(t *testing.T) {
 	m := loadManifest(t)
 	if m.Permissions == nil {
@@ -92,7 +96,8 @@ func TestManifestPermissionsMatchCode(t *testing.T) {
 	}
 }
 
-// TestNoWriteImports 是本包的只读闸:非测试源码里出现写/建/删符号即失败。
+// TestNoWriteImports is this package's read-only gate: any write/create/delete
+// symbol in non-test source fails.
 var forbiddenSymbols = regexp.MustCompile(
 	`os\.(Remove|RemoveAll|WriteFile|Mkdir|MkdirAll|Rename|Chmod|OpenFile)|exec\.Command`)
 

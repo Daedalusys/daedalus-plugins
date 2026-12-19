@@ -1,7 +1,8 @@
-// service.list 工具层测试。systemctl 注入复用 main_test.go 的 fakeSystemctl
-// 机制(KEY=VALUE capture + heredoc 打印固定 list-units 表),与 service.query
-// 测试同型:夹具确定性 + 零触碰宿主 systemd。与 main_test.go 分文件的原因是
-// 250 纯 LOC 上限。
+// service.list tool-layer tests. systemctl injection reuses main_test.go's
+// fakeSystemctl mechanism (KEY=VALUE capture + heredoc printing a fixed
+// list-units table), same shape as service.query tests: deterministic fixtures
+// and zero contact with host systemd. Split from main_test.go for the 250 pure
+// LOC ceiling.
 package main
 
 import (
@@ -18,7 +19,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// callListTool 调用 service.list 并返回 (结果, 首个文本块)。
+// callListTool calls service.list and returns (result, first text block).
 func callListTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, args map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "service.list", Arguments: args})
@@ -35,20 +36,24 @@ func callListTool(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	return res, text.Text
 }
 
-// listFixtureOutput 是三行 `systemctl list-units --type=service --all --no-legend`
-// 夹具:两行带 ● 状态字形前缀、一行无前缀(未激活单元的空 glyph 位),
-// 描述列含空格(验证只取 UNIT/LOAD/ACTIVE/SUB 前四列),外加一行无单元名
-// 的垃圾行(应被静默跳过)。sshd/nginx 行均为 loaded active running,
-// cron 行为 loaded inactive dead(active 断言素材)。
+// listFixtureOutput is a three-row
+// `systemctl list-units --type=service --all --no-legend` fixture: two rows
+// with a ● status glyph prefix, one unprefixed (empty glyph slot for an
+// inactive unit), a description column containing spaces (verifies only the
+// first four UNIT/LOAD/ACTIVE/SUB columns are used), plus a junk line without a
+// unit name (must be silently skipped). sshd/nginx rows are loaded active
+// running; cron is loaded inactive dead (material for active assertions).
 const listFixtureOutput = "● nginx.service loaded active running A high performance web server and a reverse proxy server\n" +
 	"  cron.service loaded inactive dead Regular background program processing daemon\n" +
 	"● sshd.service loaded active running OpenBSD Secure Shell server\n" +
 	"0 tokens processed.\n"
 
-// TestServiceList_Happy 端到端:夹具三单元 → 回包是 JSON 数组、按 Name
-// 升序、Properties 逐字来自夹具(反造假:凭输入拼数组元素的 handler 必然
-// 在此失败)。nil filter 走默认 "*":argv 恰为五旗标、**无追加过滤参数**
-// (capture 全等固定,同时排除 shell 包装)。
+// TestServiceList_Happy end-to-end: fixture has three units → the response is
+// a JSON array sorted by ascending Name, with Properties verbatim from the
+// fixture (anti-fake: a handler that builds array elements from input fails
+// here). nil filter uses default "*": argv is exactly the five flags with NO
+// filter argument appended (exact capture equality also rules out shell
+// wrapping).
 func TestServiceList_Happy(t *testing.T) {
 	capture := fakeSystemctl(t, listFixtureOutput)
 	session, ctx := connectSession(t)
@@ -88,7 +93,8 @@ func TestServiceList_Happy(t *testing.T) {
 			t.Errorf("%s Properties = %v, want %v(夹具逐字)", unit, got, want)
 		}
 	}
-	// 反造假硬断言:响应文本携带夹具真实键值(nginx active)。
+	// Anti-fake hard assertion: response text carries the real fixture key/value
+	// (nginx active).
 	if !strings.Contains(text, `"ActiveState": "active"`) {
 		t.Errorf("回包缺夹具值 \"ActiveState\": \"active\":\n%s", text)
 	}
@@ -102,9 +108,10 @@ func TestServiceList_Happy(t *testing.T) {
 	}
 }
 
-// TestServiceList_ExplicitFilterAppended 显式过滤 sshd → argv 末尾追加
-// 该模式(原样 argv 直发,无 .service 强制补全:filter 是模式不是单元名);
-// 显式 "*" 与默认等价,同样不追加。
+// TestServiceList_ExplicitFilterAppended: explicit filter sshd appends the
+// pattern at the end of argv (raw direct argv, no forced .service completion:
+// filter is a pattern, not a unit name); explicit "*" matches the default and
+// also appends nothing.
 func TestServiceList_ExplicitFilterAppended(t *testing.T) {
 	cases := []struct {
 		filter string
@@ -130,8 +137,8 @@ func TestServiceList_ExplicitFilterAppended(t *testing.T) {
 	}
 }
 
-// TestServiceList_EmptyFilterRejected 失败面 (b):显式空串 filter →
-// IsError=true,且在 exec 前被拒(capture 不存在)。
+// TestServiceList_EmptyFilterRejected failure surface (b): explicit empty
+// filter → IsError=true and rejected before exec (capture does not exist).
 func TestServiceList_EmptyFilterRejected(t *testing.T) {
 	capture := fakeSystemctl(t, listFixtureOutput)
 	session, ctx := connectSession(t)
@@ -145,9 +152,10 @@ func TestServiceList_EmptyFilterRejected(t *testing.T) {
 	}
 }
 
-// TestServiceList_InvalidFiltersNeverExecuted 失败面延伸:shell glob、
-// 遍历、分隔符、元字符、非 ASCII 全部 IsError=true 且零执行——
-// "非 '*' 必须过单元名字符类"是防 glob 注入的主防线。
+// TestServiceList_InvalidFiltersNeverExecuted extends the failure surface:
+// shell globs, traversal, separators, metacharacters, and non-ASCII all give
+// IsError=true with zero execution — "anything other than '*' must pass the
+// unit-name character class" is the primary defense against glob injection.
 func TestServiceList_InvalidFiltersNeverExecuted(t *testing.T) {
 	capture := fakeSystemctl(t, listFixtureOutput)
 	session, ctx := connectSession(t)
@@ -163,8 +171,9 @@ func TestServiceList_InvalidFiltersNeverExecuted(t *testing.T) {
 	}
 }
 
-// TestServiceList_ToolSpec 声明面:名称/中文描述/filter-only 可选 schema
-// (required 缺省为空 + Default 字段为 "*")/四项注解与 service.query 同族。
+// TestServiceList_ToolSpec declaration surface: name/description/filter-only
+// optional schema (required absent/empty + Default field "*")/four annotations
+// matching service.query.
 func TestServiceList_ToolSpec(t *testing.T) {
 	session, ctx := connectSession(t)
 	list := findTool(t, session, ctx, "service.list")
@@ -197,9 +206,10 @@ func TestServiceList_ToolSpec(t *testing.T) {
 	}
 }
 
-// TestValidateListFilter 直接钉过滤模式校验纯函数(argv 构造前的最后防线):
-// 空串拒、"*" 通配放行、单元名字符类放行(含 .service 全名与模板 '@')、
-// glob/遍历/分隔符/元字符拒。
+// TestValidateListFilter directly pins the pure filter validation function
+// (last line of defense before argv construction): rejects empty string, allows
+// "*" wildcard, allows the unit-name character class (including full .service
+// names and template '@'), rejects glob/traversal/separators/metacharacters.
 func TestValidateListFilter(t *testing.T) {
 	cases := []struct {
 		in      string

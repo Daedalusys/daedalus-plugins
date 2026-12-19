@@ -1,9 +1,12 @@
-// proc 五工具的入参校验、视图载荷与处理器:proc_list / proc_tree /
-// proc_fds / proc_listen / proc_cgroup。/proc 基元住在 procfs.go、
-// procfds.go、netproc.go;本文件零文件读取逻辑。
+// Input validation, view payloads, and handlers for the five proc tools:
+// proc_list / proc_tree / proc_fds / proc_listen / proc_cgroup. The /proc
+// primitives live in procfs.go, procfds.go, and netproc.go; this file contains
+// no file-reading logic.
 //
-// 输入面安全:pid 只接受 JSON 整数并强制为正,路径拼接恒用 strconv.Itoa
-// (整数没有路径语义);字符串过滤值是等值/包含比较,不进路径与 argv。
+// Input safety: pid accepts only JSON integers and must be positive; path
+// joins always use strconv.Itoa (an integer carries no path semantics).
+// String filter values are used only for equality/substring comparison and
+// never reach paths or argv.
 package main
 
 import (
@@ -86,7 +89,8 @@ type procCgroupView struct {
 	Cgroups  map[string]string `json:"cgroups"`
 }
 
-// validatePID 强制正整数(整数即无路径注入面;0/负数/溢出上限直接拒绝)。
+// validatePID requires a positive integer: an integer leaves no path-injection
+// surface, and 0, negative values, and overflow are rejected outright.
 func validatePID(pid int) error {
 	if pid <= 0 || pid > 1<<40 {
 		return fmt.Errorf("proc: pid 须为正整数: %d", pid)
@@ -94,7 +98,8 @@ func validatePID(pid int) error {
 	return nil
 }
 
-// validateFilter 复刻视图 ID 校验:非空、限长、拒绝控制字符与换行。
+// validateFilter mirrors view ID validation: non-empty, bounded length, no
+// control characters or newlines.
 func validateFilter(s string) error {
 	if s == "" || len(s) > maxFilterLen {
 		return fmt.Errorf("proc: filter 长度须在 [1, %d]", maxFilterLen)
@@ -105,8 +110,9 @@ func validateFilter(s string) error {
 	return nil
 }
 
-// handleProcList 审计口径:filter 校验拒绝 denied,resolveProcRoot/扫描故障
-// error,其余 success;args 仅在客户端提供 filter 时记录。
+// handleProcList audit semantics: filter validation rejection maps to denied,
+// resolveProcRoot/scan failures to error, and the rest to success; args record
+// filter only when supplied by the client.
 func handleProcList(ctx context.Context, _ *mcp.CallToolRequest, in procListIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := procListResult(ctx, in)
 	args := map[string]any{}
@@ -194,9 +200,10 @@ func procFdsResult(_ context.Context, in procFdsIn) (*mcp.CallToolResult, string
 	}
 	entries, unreadable, err := scanProcFDs(root, in.PID, in.Kinds)
 	if err != nil {
-		// 他人进程的 /proc/<pid>/fd 不可读是常态(插件以非 root 运行)。此时返回
-		// 空视图 + denied 标记,让调用方区分「没有 fd」与「读不到」,而不是整体失败;
-		// 其余故障(pid 不存在等)仍然报错。
+		// Another process's /proc/<pid>/fd is commonly unreadable because the
+		// plugin runs as non-root. Return an empty view with the denied flag so
+		// callers can distinguish "no fds" from "cannot read" instead of failing
+		// the whole call; other failures (missing pid, etc.) still return errors.
 		if !errors.Is(err, fs.ErrPermission) {
 			return raisedError(toolName, err), "error", err
 		}

@@ -1,5 +1,6 @@
-// snapshot_list 的行为测试:后端列举必须"不造假"——未知/不可用后端给空数组
-// 而不是错误或假对象,真执行失败要可见但类型不变。
+// snapshot_list behavior tests: backend listing must not fabricate — unknown
+// or unavailable backends return an empty array, not an error or fake object,
+// while real execution failures stay visible without changing types.
 package main
 
 import (
@@ -9,7 +10,8 @@ import (
 	"testing"
 )
 
-// listCommandArgs 返回某后端的只读列举 argv(测试据此断言调用序列)。
+// listCommandArgs returns a backend's read-only listing argv (tests assert
+// call sequences against it).
 func listCommandArgs(backend string) []string {
 	switch backend {
 	case "btrfs":
@@ -22,8 +24,9 @@ func listCommandArgs(backend string) []string {
 	return nil
 }
 
-// TestProbeLvmSnapperRegistered 钉死插入 lvm/snapper 后的优先级顺序:
-// btrfs ≫ lvm ≫ snapper ≫ rsync,rsync 不得因先写就排前面。
+// TestProbeLvmSnapperRegistered pins the priority order after adding
+// lvm/snapper: btrfs ≫ lvm ≫ snapper ≫ rsync; rsync must not rank earlier just
+// because it was added first.
 func TestProbeLvmSnapperRegistered(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{stdout: "v1.2.3", code: 0}}}
 	stubSeams(t, fakePathSet("/usr/sbin/lvs", "/usr/bin/snapper"), fe)
@@ -44,7 +47,8 @@ func TestProbeLvmSnapperRegistered(t *testing.T) {
 	}
 }
 
-// TestListUnsupportedBackendReturnsEmpty 未知后端:空数组、无 error、零 exec。
+// TestListUnsupportedBackendReturnsEmpty: unknown backend → empty array, no
+// error, zero exec.
 func TestListUnsupportedBackendReturnsEmpty(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{code: 0}}}
 	stubSeams(t, fakePathSet("/usr/bin/btrfs"), fe)
@@ -66,8 +70,8 @@ func TestListUnsupportedBackendReturnsEmpty(t *testing.T) {
 	}
 }
 
-// TestListUnavailableBackendReturnsEmpty 后端不可用(候选路径全不存在):
-// 空数组、无 error。
+// TestListUnavailableBackendReturnsEmpty: unavailable backend (no candidate
+// path exists): empty array, no error.
 func TestListUnavailableBackendReturnsEmpty(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{code: 0}}}
 	stubSeams(t, fakePathSet(), fe)
@@ -86,7 +90,8 @@ func TestListUnavailableBackendReturnsEmpty(t *testing.T) {
 	}
 }
 
-// TestListExecFailureKeepsEmptyArray 真执行失败:空数组(不是 null)+ error 非空。
+// TestListExecFailureKeepsEmptyArray: real execution failure → empty array
+// (not null) + non-empty error.
 func TestListExecFailureKeepsEmptyArray(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{
 		stderr: "ERROR: not a btrfs filesystem",
@@ -108,7 +113,7 @@ func TestListExecFailureKeepsEmptyArray(t *testing.T) {
 	}
 }
 
-// TestParseBtrfsList 解析 btrfs subvolume list 的 ID/path 两列。
+// TestParseBtrfsList parses the ID/path columns of btrfs subvolume list.
 func TestParseBtrfsList(t *testing.T) {
 	out := "ID 256 gen 30 top level 5 path @snapshots/root\n" +
 		"ID 257 gen 31 top level 5 path <FS_TREE>/snap\n" +
@@ -125,7 +130,8 @@ func TestParseBtrfsList(t *testing.T) {
 	}
 }
 
-// TestParseLvmList 只有快照属性的逻辑卷入选,普通卷必须丢弃。
+// TestParseLvmList includes only logical volumes with snapshot attributes;
+// regular volumes must be dropped.
 func TestParseLvmList(t *testing.T) {
 	out := "rootvol|-wi-ao----|          |  \n" +
 		"snap1|s|0|100.00\n" +
@@ -144,7 +150,8 @@ func TestParseLvmList(t *testing.T) {
 	}
 }
 
-// TestParseSnapperCSV 跳过表头,id 取首列,name 取 description 列。
+// TestParseSnapperCSV skips the header, takes id from the first column and
+// name from the description column.
 func TestParseSnapperCSV(t *testing.T) {
 	out := "ID,#,Date,Time,User,Cleanup,Description,Type\n" +
 		"1,0,2026-11-01 10:00,10:00:00,root,default,daily snapshot,single\n" +
@@ -161,8 +168,8 @@ func TestParseSnapperCSV(t *testing.T) {
 	}
 }
 
-// TestDefaultBackendUsesRecommended 省略 backend 时走 recommended 对应的后端,
-// 且只执行只读 argv。
+// TestDefaultBackendUsesRecommended: omitting backend uses the recommended
+// backend, and runs only read-only argv.
 func TestDefaultBackendUsesRecommended(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{
 		{stdout: "btrfs-progs v6.8", code: 0},
@@ -200,7 +207,8 @@ func TestDefaultBackendUsesRecommended(t *testing.T) {
 	}
 }
 
-// TestRsyncHasNoRegistry rsync 可用但没有快照注册表:空数组、无 error。
+// TestRsyncHasNoRegistry: rsync is available but has no snapshot registry:
+// empty array, no error.
 func TestRsyncHasNoRegistry(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{stdout: "rsync  version 3.2.7", code: 0}}}
 	stubSeams(t, fakePathSet("/usr/bin/rsync"), fe)

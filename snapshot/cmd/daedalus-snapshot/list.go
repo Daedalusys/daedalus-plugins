@@ -6,25 +6,28 @@ import (
 	"strings"
 )
 
-// snapshotEntry 是一条快照事实(ID 与人类可读名字)。
+// snapshotEntry is one snapshot fact (ID and human-readable name).
 type snapshotEntry struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
-// snapshotListIn 是 snapshot_list 的入参:backend 省略时用 recommended。
+// snapshotListIn is the snapshot_list input: backend omitted uses recommended.
 type snapshotListIn struct {
 	Backend *string `json:"backend,omitempty"`
 }
 
-// rsyncBackend 是唯一没有快照注册表的后端:它只是文件拷贝兜底。
+// rsyncBackend is the only backend without a snapshot registry: it is just a
+// file-copy fallback.
 const rsyncBackend = "rsync"
 
-// snapshotListPayload 组装 snapshot_list 回包。
+// snapshotListPayload builds the snapshot_list response.
 //
-// 三种结局刻意区分开:未知/不可用后端给空数组且 **不带** error(不可用不是
-// 错误,下游不该为此重试);命令真执行失败给空数组 + error(失败必须可见);
-// 成功给解析结果。snapshots 恒为数组,绝不为 null。
+// The three outcomes are deliberately distinct: an unknown or unavailable
+// backend returns an empty array WITHOUT error (unavailable is not an error and
+// downstream must not retry); a command that actually ran and failed returns an
+// empty array + error (failures must stay visible); success returns parsed
+// results. snapshots is always an array, never null.
 func snapshotListPayload(ctx context.Context, in snapshotListIn) map[string]any {
 	backend := ""
 	if in.Backend != nil {
@@ -45,12 +48,13 @@ func snapshotListPayload(ctx context.Context, in snapshotListIn) map[string]any 
 	return snapshotPayload(ctx, probe, available, backend)
 }
 
-// snapshotPayload 对单个后端执行只读列举。
+// snapshotPayload runs a read-only listing for one backend.
 func snapshotPayload(ctx context.Context, probe backendProbe, available bool, backend string) map[string]any {
 	if !available {
 		return emptySnapshotList(backend)
 	}
-	// rsync 没有快照注册表:可用但无快照不是错误。
+	// rsync has no snapshot registry: available but with no snapshots is not an
+	// error.
 	if backend == rsyncBackend {
 		return emptySnapshotList(backend)
 	}
@@ -82,12 +86,14 @@ func snapshotPayload(ctx context.Context, probe backendProbe, available bool, ba
 	return map[string]any{"backend": backend, "snapshots": entries}
 }
 
-// listCommand 给出后端对应的只读列举 argv 与解析器。三条命令都只读:
-// btrfs subvolume list / lvs 查询 / snapper 列举,不含任何 create/delete/undo。
+// listCommand returns the backend's read-only listing argv and parser. All
+// three commands are read-only: btrfs subvolume list / lvs query / snapper
+// list, with no create/delete/undo.
 func listCommand(backend string) ([]string, func(string) []snapshotEntry) {
 	switch backend {
 	case "btrfs":
-		// -o 只列该子卷下的快照;/ 是默认挂载点(本插件不接 mountpoint 入参)。
+		// -o lists only snapshots under that subvolume; / is the default mountpoint
+		// (this plugin takes no mountpoint argument).
 		return []string{"subvolume", "list", "-o", "/"}, parseBtrfsList
 	case "lvm":
 		return []string{"--noheadings", "--separator", "|", "-o", "lv_name,lv_attr,origin,snap_percent"}, parseLvmList
@@ -97,17 +103,19 @@ func listCommand(backend string) ([]string, func(string) []snapshotEntry) {
 	return nil, nil
 }
 
-// emptySnapshotList 表达"没有可列举的快照":数组恒为空,不出现 error 键。
+// emptySnapshotList expresses "no listable snapshots": the array is always
+// empty and no error key appears.
 func emptySnapshotList(backend string) map[string]any {
 	return map[string]any{"backend": backend, "snapshots": []snapshotEntry{}}
 }
 
-// failedSnapshotList 表达"命令确实跑过并失败":失败可见,但 snapshots 的类型不变。
+// failedSnapshotList expresses "the command really ran and failed": the
+// failure is visible, but the snapshots type stays the same.
 func failedSnapshotList(backend, message string) map[string]any {
 	return map[string]any{"backend": backend, "snapshots": []snapshotEntry{}, "error": message}
 }
 
-// probeByName 按名字取后端探测描述。
+// probeByName looks up a backend probe description by name.
 func probeByName(backend string) (backendProbe, bool) {
 	for _, probe := range backendProbes {
 		if probe.Name == backend {
@@ -117,7 +125,8 @@ func probeByName(backend string) (backendProbe, bool) {
 	return backendProbe{}, false
 }
 
-// firstExisting 按候选顺序取第一个存在的路径;不搜 PATH。
+// firstExisting returns the first existing candidate path in order; no PATH
+// search.
 func firstExisting(candidates []string) string {
 	for _, c := range candidates {
 		if pathExists(c) {
@@ -127,8 +136,9 @@ func firstExisting(candidates []string) string {
 	return ""
 }
 
-// parseBtrfsList 解析 `btrfs subvolume list` 输出:"ID <id> ... path <name>"。
-// 只认以 ID 开头的行;没有 path 字段的行无法给出名字,跳过。
+// parseBtrfsList parses `btrfs subvolume list` output: "ID <id> ... path
+// <name>". Only lines starting with ID are recognized; lines without a path
+// field cannot provide a name and are skipped.
 func parseBtrfsList(out string) []snapshotEntry {
 	entries := []snapshotEntry{}
 	for _, line := range strings.Split(out, "\n") {
@@ -153,9 +163,10 @@ func parseBtrfsList(out string) []snapshotEntry {
 	return entries
 }
 
-// parseLvmList 解析 `lvs --separator |` 输出:首列 lv_name、次列 lv_attr。
-// 只有属性首字符为 s(快照)或 S(精简快照)的逻辑卷入选。LVM 快照没有描述,
-// name 就用 lv_name —— 不臆造一个看起来像描述的字段。
+// parseLvmList parses `lvs --separator |` output: first column lv_name,
+// second lv_attr. Only logical volumes whose attr starts with s (snapshot) or
+// S (thin snapshot) qualify. LVM snapshots have no description, so name uses
+// lv_name — don't invent a description-like field.
 func parseLvmList(out string) []snapshotEntry {
 	entries := []snapshotEntry{}
 	for _, line := range strings.Split(out, "\n") {
@@ -179,9 +190,11 @@ func parseLvmList(out string) []snapshotEntry {
 	return entries
 }
 
-// parseSnapperCSV 解析 `snapper --csvout list` 输出。表头行按首列名识别,
-// description 列按表头名定位(不同版本的列序不尽相同),定位不到时退回末列。
-// 首列非数字的行不是数据行,跳过。
+// parseSnapperCSV parses `snapper --csvout list` output. The header row is
+// identified by the first column name, and the description column is located by
+// header name (column order differs across versions), falling back to the last
+// column when not found. Rows whose first column is not numeric are not data
+// rows and are skipped.
 func parseSnapperCSV(out string) []snapshotEntry {
 	entries := []snapshotEntry{}
 	descriptionCol := -1

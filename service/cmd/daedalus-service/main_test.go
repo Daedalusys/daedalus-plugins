@@ -1,10 +1,11 @@
-// daedalus-service 行为测试:骨架层(serverName / isCleanShutdown)+
-// service.query 工具层 + 共享夹具机制
-// (fakeSystemctl / connectSession / findTool)。service.list 与握手冒烟/
-// systemd 全景测试因 250 纯 LOC 上限分居 main_list_test.go 与
-// systemd_test.go。systemctl 一律经包级 systemctlBinary 注入
-// t.TempDir() 下的 shell 夹具(输出固定夹具表),绝不触碰宿主真实 systemd
-// ——测试确定性 + 隔离性双重保证。
+// daedalus-service behavior tests: skeleton layer (serverName /
+// isCleanShutdown) + service.query tool layer + shared fixture mechanisms
+// (fakeSystemctl / connectSession / findTool). service.list, the handshake
+// smoke test, and systemd panorama tests live in main_list_test.go and
+// systemd_test.go because of the 250 pure LOC ceiling. systemctl is always
+// injected via the package-level systemctlBinary pointing at a shell fixture
+// under t.TempDir() (printing a fixed fixture table), never touching host
+// systemd — ensuring both determinism and isolation.
 package main
 
 import (
@@ -26,23 +27,27 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// TestIsCleanShutdown 断言三类"正常结束"err 均归类为干净退出,
-// 且真实故障 err 不被误归类(否则 stderr 错误通道会被静默吞掉)。
+// TestIsCleanShutdown asserts all three "clean termination" errors classify
+// as clean exit, and that a real failure error is not misclassified (otherwise
+// the stderr error channel would be silently swallowed).
 func TestIsCleanShutdown(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
 		want bool
 	}{
-		// 客户端断开:context.Canceled(含包装形态,errors.Is 穿透语义)。
+		// Client disconnect: context.Canceled (including wrapped form, exercising
+		// errors.Is unwrap semantics).
 		{"context.Canceled", context.Canceled, true},
 		{"context.Canceled 包装", fmtWrap(context.Canceled), true},
-		// stdin EOF:裸 io.EOF 与包装形态。
+		// stdin EOF: bare io.EOF and wrapped form.
 		{"io.EOF", io.EOF, true},
 		{"io.EOF 包装", fmtWrap(io.EOF), true},
-		// SDK 内部 jsonrpc2.ErrServerClosing:位于 internal 包,只能按消息前缀归类。
+		// SDK-internal jsonrpc2.ErrServerClosing: in an internal package, so it
+		// can only be classified by message prefix.
 		{"server is closing 前缀", errors.New("server is closing: session terminated"), true},
-		// 反例:真实故障必须走非零退出 + stderr 上报;相似但非前缀的消息不得误判。
+		// Counter-example: real failures must exit non-zero and report on stderr;
+		// similar messages lacking the prefix must not be misclassified.
 		{"普通错误", errors.New("boom"), false},
 		{"非前缀相似串", errors.New("closing server now"), false},
 	}
@@ -53,10 +58,12 @@ func TestIsCleanShutdown(t *testing.T) {
 	}
 }
 
-// fmtWrap 以 %w 包装错误,验证 errors.Is 穿透而非直接相等匹配。
+// fmtWrap wraps an error with %w to verify errors.Is unwrapping rather than
+// direct equality.
 func fmtWrap(err error) error { return fmt.Errorf("mcp: %w", err) }
 
-// findTool 经 tools/list 按名称取回指定工具声明(不依赖 SDK 返回顺序)。
+// findTool retrieves a tool declaration by name via tools/list (independent of
+// SDK return order).
 func findTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string) *mcp.Tool {
 	t.Helper()
 	res, err := session.ListTools(ctx, nil)
@@ -72,8 +79,8 @@ func findTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, nam
 	return nil
 }
 
-// connectSession 建立内存内 MCP 会话(同 cmd/daedalus-pkg 实证形态),
-// 并在测试结束时校验会话与服务器均干净退出。
+// connectSession creates an in-memory MCP session (matching cmd/daedalus-pkg)
+// and checks at test end that both session and server exit cleanly.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -100,7 +107,7 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callTool 调用 service.query 并返回 (结果, 首个文本块)。
+// callTool calls service.query and returns (result, first text block).
 func callTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, args map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "service.query", Arguments: args})
@@ -117,9 +124,10 @@ func callTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, arg
 	return res, text.Text
 }
 
-// fakeSystemctl 在 t.TempDir() 下生成假 systemctl:把收到的 argv 逐行
-// 追加到 capture 文件,再向 stdout 打印固定 output。以 systemctlBinary
-// 覆写完成注入(测试结束自动还原),返回 capture 路径。
+// fakeSystemctl generates a fake systemctl under t.TempDir(): it appends each
+// received argv line to the capture file, then prints fixed output to stdout.
+// Injection overrides systemctlBinary (restored automatically at cleanup) and
+// returns the capture path.
 func fakeSystemctl(t *testing.T, output string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -136,8 +144,8 @@ func fakeSystemctl(t *testing.T, output string) string {
 	return capture
 }
 
-// happyFixtureOutput 是 sshd.service(未运行态)的固定 systemctl show 表,
-// 键与 curated 属性白名单逐字一致。
+// happyFixtureOutput is the fixed systemctl show table for sshd.service
+// (inactive); its keys match the curated property whitelist verbatim.
 const happyFixtureOutput = "MainPID=0\n" +
 	"LoadState=loaded\n" +
 	"ActiveState=inactive\n" +
@@ -146,11 +154,13 @@ const happyFixtureOutput = "MainPID=0\n" +
 	"ActiveEnterTimestamp=\n" +
 	"FragmentPath=/usr/lib/systemd/system/sshd.service\n"
 
-// TestServiceQuery_Happy 端到端:夹具报 ActiveState=inactive,断言回包
-// 是 jsonResult 缩进形态的 objectmodel.ServiceState,且 Properties 逐字
-// 来自夹具输出(反造假:凭输入凭空拼 {kind,name} 而无 Properties 的
-// handler 必然在此失败)。同时钉 argv:show + <unit>.service + 白名单
-// --property 逐项全等(全等本身即排除 shell 包装与 -c 注入)。
+// TestServiceQuery_Happy end-to-end: the fixture reports
+// ActiveState=inactive, asserting the response is an objectmodel.ServiceState
+// in jsonResult's indented form and Properties come verbatim from fixture
+// output (anti-fake: a handler that fabricates {kind,name} without Properties
+// fails here). Also pins argv: show + <unit>.service + whitelist --property
+// items exactly (exact equality itself rules out shell wrapping and -c
+// injection).
 func TestServiceQuery_Happy(t *testing.T) {
 	capture := fakeSystemctl(t, happyFixtureOutput)
 	session, ctx := connectSession(t)
@@ -159,7 +169,8 @@ func TestServiceQuery_Happy(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("合法查询被误判为错误: %s", text)
 	}
-	// 反造假硬断言:响应文本必须携带夹具里的真实键值。
+	// Anti-fake hard assertion: response text must carry the real fixture
+	// key/value.
 	if !strings.Contains(text, `"ActiveState": "inactive"`) {
 		t.Errorf("回包缺夹具值 \"ActiveState\": \"inactive\":\n%s", text)
 	}
@@ -191,9 +202,10 @@ func TestServiceQuery_Happy(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_InvalidNamesNeverExecuted 失败面 (a):空名、路径分隔符、
-// ".." 遍历、空白、shell 元字符、非 ASCII、空字节全部 IsError=true,
-// 且在 argv 构造前被拒(假 systemctl 从未被拉起,capture 文件不存在)。
+// TestServiceQuery_InvalidNamesNeverExecuted failure surface (a): empty names,
+// path separators, ".." traversal, whitespace, shell metacharacters, non-ASCII,
+// and NUL bytes all give IsError=true and are rejected before argv construction
+// (the fake systemctl is never invoked and the capture file does not exist).
 func TestServiceQuery_InvalidNamesNeverExecuted(t *testing.T) {
 	capture := fakeSystemctl(t, happyFixtureOutput)
 	session, ctx := connectSession(t)
@@ -209,8 +221,9 @@ func TestServiceQuery_InvalidNamesNeverExecuted(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_NotFoundIsObservation not-found 是观测结果,不是工具错误:
-// 回包 isError=false,exists=false,Properties 保留 systemctl 原文。
+// TestServiceQuery_NotFoundIsObservation: not-found is an observation, not a
+// tool error: response isError=false, exists=false, Properties keep raw
+// systemctl text.
 func TestServiceQuery_NotFoundIsObservation(t *testing.T) {
 	fakeSystemctl(t, "MainPID=0\nLoadState=not-found\nActiveState=inactive\n"+
 		"SubState=dead\nUnitFileState=\nActiveEnterTimestamp=\nFragmentPath=\n")
@@ -232,8 +245,8 @@ func TestServiceQuery_NotFoundIsObservation(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_MaskedIsExisting masked 的单元仍然存在(只是被屏蔽):
-// exists=true,UnitFileState 保留 masked。
+// TestServiceQuery_MaskedIsExisting: masked units still exist (just blocked):
+// exists=true and UnitFileState stays masked.
 func TestServiceQuery_MaskedIsExisting(t *testing.T) {
 	fakeSystemctl(t, "MainPID=0\nLoadState=masked\nActiveState=inactive\n"+
 		"SubState=dead\nUnitFileState=masked\nActiveEnterTimestamp=\nFragmentPath=\n")
@@ -255,7 +268,8 @@ func TestServiceQuery_MaskedIsExisting(t *testing.T) {
 	}
 }
 
-// fakeSystemctlFail 注入一个恒失败的假 systemctl(非零退出 + stderr)。
+// fakeSystemctlFail injects a fake systemctl that always fails (non-zero exit
+// + stderr).
 func fakeSystemctlFail(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -269,7 +283,8 @@ func fakeSystemctlFail(t *testing.T) {
 	t.Cleanup(func() { systemctlBinary = orig })
 }
 
-// TestServiceQuery_SystemctlFailureStillError 只有 systemctl 真失败才是工具错误。
+// TestServiceQuery_SystemctlFailureStillError: only a real systemctl failure
+// is a tool error.
 func TestServiceQuery_SystemctlFailureStillError(t *testing.T) {
 	fakeSystemctlFail(t)
 	session, ctx := connectSession(t)
@@ -280,16 +295,18 @@ func TestServiceQuery_SystemctlFailureStillError(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_ToolSpec 失败面 (c) 对应物:经 tools/list 断言工具
-// 声明面——名称/中文描述/name-only required schema/四项注解
-// (OpenWorldHint=false 是本服务器与 pkg 的差异点,必须显式钉)。
+// TestServiceQuery_ToolSpec corresponds to failure surface (c): asserts the
+// tool declaration via tools/list — name/description/name-only required
+// schema/four annotations (OpenWorldHint=false differs from pkg and must be
+// explicitly pinned).
 func TestServiceQuery_ToolSpec(t *testing.T) {
 	session, ctx := connectSession(t)
 	tool := findTool(t, session, ctx, "service.query")
 	if !strings.Contains(tool.Description, "只读查询 systemd 单元属性") {
 		t.Errorf("描述漂移(中文规格): %q", tool.Description)
 	}
-	// 工具没有 OutputSchema,描述是客户端唯一能看到的契约:存在性位必须写在里面。
+	// The tool has no OutputSchema, so the description is the only contract the
+	// client sees: the existence field must be mentioned there.
 	if !strings.Contains(tool.Description, "exists") ||
 		!strings.Contains(tool.Description, "not-found") {
 		t.Errorf("描述未说明 exists 字段(客户端看不到存在性位): %q", tool.Description)
@@ -315,24 +332,27 @@ func TestServiceQuery_ToolSpec(t *testing.T) {
 	}
 }
 
-// TestNormalizeUnitName 直接钉名字校验 + 隐式 .service 补全规则
-// (argv 构造前的最后一道纯函数防线)。wantErr 行为拒绝面。
+// TestNormalizeUnitName directly pins name validation + implicit .service
+// completion rules (the last pure-function defense before argv construction).
+// wantErr marks rejection cases.
 func TestNormalizeUnitName(t *testing.T) {
 	cases := []struct {
 		in, want string
 		wantErr  bool
 	}{
-		{"sshd", "sshd.service", false},                   // 隐式补后缀
-		{"sshd.service", "sshd.service", false},           // 已带后缀不得重复追加
-		{"getty@tty1", "getty@tty1.service", false},       // 模板实例 '@' 合法
-		{"my_unit-2.v1", "my_unit-2.v1.service", false},   // 下划线/连字符/点合法
-		{"user@1000.service", "user@1000.service", false}, // 模板 + 已有后缀
-		{"", "", true}, {"..", "", true}, {"sshd.", "", true}, // 空 + 遍历/拼接 ".." 形态
-		{"a/b", "", true}, {"a\\b", "", true}, // 路径分隔符
-		{"a b", "", true}, {"a;b", "", true}, {"$(id)", "", true}, // 空白与 shell 注入
-		{"café", "", true}, {"x\x00y", "", true}, // 非 ASCII 与空字节
-		// 前导 `-` 守门:systemd 单元名语法不存在前导中划线,`--all`/`-type` 之类
-		// 会被 `systemctl show <unit>` 解析成选项旗标(argv 注入),源头即拒。
+		{"sshd", "sshd.service", false},                   // implicit suffix completion
+		{"sshd.service", "sshd.service", false},           // suffix already present, must not re-append
+		{"getty@tty1", "getty@tty1.service", false},       // template instance '@' is valid
+		{"my_unit-2.v1", "my_unit-2.v1.service", false},   // underscore/hyphen/dot are valid
+		{"user@1000.service", "user@1000.service", false}, // template + existing suffix
+		{"", "", true}, {"..", "", true}, {"sshd.", "", true}, // empty + traversal/concatenated ".." forms
+		{"a/b", "", true}, {"a\\b", "", true}, // path separators
+		{"a b", "", true}, {"a;b", "", true}, {"$(id)", "", true}, // whitespace and shell injection
+		{"café", "", true}, {"x\x00y", "", true}, // non-ASCII and NUL bytes
+		// Leading `-` gate: systemd unit names have no leading dash, and forms
+		// like `--all`/`-type` would be parsed as option flags by
+		// `systemctl show <unit>` (argv injection), so they are rejected at the
+		// source.
 		{"-sshd", "", true}, {"--all", "", true}, {"-q", "", true},
 	}
 	for _, tc := range cases {

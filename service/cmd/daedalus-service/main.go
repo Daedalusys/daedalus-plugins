@@ -1,12 +1,17 @@
-// Command daedalus-service 是 Service 观测能力 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-service is the Service observation MCP server (stdio
+// JSON-RPC, read-only).
 //
-// 类型化 systemd 单元观测(属性查询 + 服务列表,返回 objectmodel.ServiceState
-// 载荷)+ systemd 全景视图三工具(systemd.go:失败单元/timer 时刻/依赖图);
-// service.list 的处理器与解析住在同包 list.go。载荷 schema 单一事实源在
-// daedalus-sdk/objectmodel/envelope.go 与 objectmodel.go(JSON 清单不能携带注释)。
+// Typed systemd unit observation (property query + service list, returning
+// objectmodel.ServiceState payloads) plus three systemd panorama tools
+// (systemd.go: failed units / timer times / dependency graph); service.list's
+// handler and parser live in the same package's list.go. The single source of
+// truth for payload schemas is daedalus-sdk/objectmodel/envelope.go and
+// objectmodel.go (JSON manifests cannot carry comments).
 //
-// 安全边界:单元名/过滤模式先经白名单正则 + 遍历检查(argv 构造前拒绝),再经
-// os/exec argv 直发执行 systemctl(绝不经过 sh -c);属性查询限定只读白名单。
+// Security boundary: unit names and filter patterns pass a whitelist regex plus
+// traversal check (rejected before argv construction), then run systemctl via
+// os/exec with direct argv (never sh -c); property queries are limited to a
+// read-only whitelist.
 package main
 
 import (
@@ -35,16 +40,19 @@ import (
 
 const serverName = "daedalus-service"
 
-// systemctlBinary 是 systemctl 的绝对路径。包级变量而非常量的唯一理由:测试
-// 注入 t.TempDir() 下的夹具,永不触碰宿主真实 systemd。
+// systemctlBinary is the absolute path to systemctl. It is a package variable
+// instead of a constant solely so tests can inject a fixture under t.TempDir()
+// without ever touching the host's real systemd.
 var systemctlBinary = "/usr/bin/systemctl"
 
-// systemctlTimeout 为单次 systemctl 调用的兜底超时(30s)。本服务不加载
-// policy.toml(仅只读查询,无策略面),故以编译期常量固定。
+// systemctlTimeout is the fallback timeout for a single systemctl call (30s).
+// This service does not load policy.toml (read-only queries only, no policy
+// surface), so it is fixed as a compile-time constant.
 const systemctlTimeout = 30 * time.Second
 
-// queryProperties 是 service.query 的只读属性白名单。systemctl show 对未知单元
-// 也会回 LoadState=not-found,故"单元不存在"经 LoadState 判定而非退出码。
+// queryProperties is the read-only property whitelist for service.query.
+// systemctl show returns LoadState=not-found even for unknown units, so "unit
+// does not exist" is decided by LoadState rather than the exit code.
 var queryProperties = []string{
 	"ActiveState",
 	"SubState",
@@ -55,33 +63,38 @@ var queryProperties = []string{
 	"FragmentPath",
 }
 
-// unitNamePattern 是单元名白名单正则:仅字母/数字/下划线/点/@/-,天然排除
-// 路径分隔符、shell 元字符、空白与注入语法;".." 遍历由 normalizeUnitName 兜底。
-// 首字符类刻意排除 `-`:systemd 单元名语法上不存在前导中划线,而前导 `-`
-// 会被 `systemctl show <unit>` 解析成选项旗标——argv 注入面在源头即拒,
-// 合法名永不抵达 exec。
+// unitNamePattern is the unit-name whitelist regex: letters, digits,
+// underscore, dot, @, and - only, naturally excluding path separators, shell
+// metacharacters, whitespace, and injection syntax; ".." traversal is caught by
+// normalizeUnitName. The first character class deliberately excludes `-`:
+// systemd unit names have no leading dash, and a leading `-` would be parsed as
+// an option flag by `systemctl show <unit>` — rejecting it at the source closes
+// the argv injection surface before valid names reach exec.
 var unitNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$`)
 
 type serviceQueryIn struct {
 	Name string `json:"name"`
 }
 
-// serviceQueryOut 是 service.query 的回包:ServiceState 内嵌 + 显式存在性位。
-// 「单元不存在 / 被 mask」是观测结果而不是失败,消费方不该靠匹配 LoadState 文本判断。
+// serviceQueryOut is the service.query response: embedded ServiceState plus an
+// explicit existence flag. A missing or masked unit is an observation, not a
+// failure, and consumers should not have to match LoadState text to tell.
 type serviceQueryOut struct {
 	objectmodel.ServiceState
 	Exists bool `json:"exists"`
 }
 
 func main() {
-	// 启动期:读 policy 把 state 轮转阈值装进包全局;读不到则警告 + 默认(64 MiB)。
-	// 宽容设计——生产主路径中 state 轮转是 best-effort 缓存,不该阻断 MCP 服务器起动。
+	// At startup, read policy to install the state rotation threshold into the
+	// package global; if unavailable, warn and use the 64 MiB default. Tolerant by
+	// design: state rotation is a best-effort cache and must not block MCP server
+	// startup.
 	configureStateRotationFromPolicy()
 
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors after Run returns go to
+	// stderr to keep stdout's JSON-RPC stream intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -91,9 +104,10 @@ func main() {
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes clean termination: a client disconnect on stdin
+// (context.Canceled / EOF) and the SDK-internal jsonrpc2.ErrServerClosing
+// ("server is closing: ..."). ErrServerClosing lives in an internal package and
+// cannot be matched with errors.Is, so it is classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -101,14 +115,17 @@ func isCleanShutdown(err error) bool {
 	return strings.HasPrefix(err.Error(), "server is closing")
 }
 
-// 协议协商由 go-sdk 默认处理:同时接受 copilot exec.ts 握手与 76 脚本 binary_tools
-// 两种客户端,不加任何自定义版本逻辑。
-// loadPolicyForState 是包级可注入的政策加载错;测试可覆写。生产态指向 policy.Load。
+// Protocol negotiation is handled by go-sdk defaults: it accepts both the
+// copilot exec.ts handshake and the 76 script's binary_tools clients without
+// custom version logic.
+// loadPolicyForState is an injectable policy-loading hook (tests may override
+// it); production points at policy.Load.
 var loadPolicyForState = func() (*policy.Policy, error) { return policy.Load("") }
 
-// configureStateRotationFromPolicy 读 policy 并把 state 轮转阈值设进包全局;
-// 读不到任何合法 policy 也不阻断起动(警告 + 默认 64 MiB)。daedalus-service
-// 是 daemon/service 类进程,容错姿态与 state 写盘 best-effort 一致。
+// configureStateRotationFromPolicy reads policy and installs the state
+// rotation threshold into the package global; lacking any valid policy does not
+// block startup (warn + 64 MiB default). daedalus-service is a daemon/service
+// process, so this tolerant stance matches best-effort state writes.
 func configureStateRotationFromPolicy() {
 	pol, err := loadPolicyForState()
 	if err != nil {
@@ -126,8 +143,9 @@ func newServer() *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk v1.7.0 的 DestructiveHint/OpenWorldHint 为 *bool 且 SDK 未导出
-	// 取址助手,按实证形态用局部变量取址(只读查询必然非破坏性、封闭世界)。
+	// go-sdk v1.7.0 exposes DestructiveHint/OpenWorldHint as *bool without an
+	// address-taking helper, so take the address of locals (read-only queries are
+	// necessarily non-destructive and closed-world).
 	nonDestructive := false
 	closedWorld := false
 	annotations := &mcp.ToolAnnotations{
@@ -159,22 +177,24 @@ func newServer() *mcp.Server {
 				"filter": {
 					Type:        "string",
 					Description: "单元名匹配模式,仅接受字母/数字/下划线/点/@/- 组成的单元名或其子串（默认：'*' 列出全部）。",
-					Default:     json.RawMessage(`"*"`), // 缺省参数 filter="*",镜像 pkg dnf_list_installed 形态
+					Default:     json.RawMessage(`"*"`), // default filter="*", mirroring pkg dnf_list_installed
 				},
 			},
 		},
 		Annotations: annotations,
 	}, handleServiceList)
 
-	// systemd 全景视图三工具(systemd_failed/timer_next/dependencies)注册
-	// 面住在 systemd.go,本文件只留一行挂载点(250 纯 LOC 纪律)。
+	// Registration for the three systemd panorama tools
+	// (systemd_failed/timer_next/dependencies) lives in systemd.go; this file
+	// only keeps a one-line mount point (250 pure LOC discipline).
 	registerSystemdTools(server, annotations)
 
 	return server
 }
 
-// handleServiceQuery 是 service.query 的审计入口:验证拒绝 denied,
-// systemctl 故障 error;not-found/masked 是观测结果,走 success。
+// handleServiceQuery is the audit entry point for service.query: validation
+// rejection maps to denied, systemctl failure to error; not-found/masked are
+// observations and map to success.
 func handleServiceQuery(ctx context.Context, _ *mcp.CallToolRequest, in serviceQueryIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := serviceQueryResult(ctx, in)
 	recordAudit("service.query", outcome, map[string]any{"name": in.Name}, cause)
@@ -192,29 +212,34 @@ func serviceQueryResult(ctx context.Context, in serviceQueryIn) (*mcp.CallToolRe
 	if err != nil {
 		return raisedError(toolName, err), "error", err
 	}
-	// not-found 与 masked 都是观测结果:前者表示单元不存在,后者表示存在但被屏蔽。
-	// 只有 systemctl 调用失败才是工具错误(上方已返回)。
+	// not-found and masked are both observations: the former means the unit does
+	// not exist, the latter means it exists but is masked. Only a systemctl call
+	// failure is a tool error (already returned above).
 	out := serviceQueryOut{
 		ServiceState: objectmodel.ServiceState{
 			Kind:         string(objectmodel.KindService),
 			Name:         unit,
-			DesiredState: "", // 观测态无期望(查询路径恒空)
+			DesiredState: "", // observation has no desired state (always empty on query)
 			Properties:   props,
 			Conditions:   deriveConditions(props),
 		},
-		// LoadState=not-found 是「不存在」的唯一判据;masked 的单元仍存在。
+		// LoadState=not-found is the sole criterion for "absent"; masked units
+		// still exist.
 		Exists: props["LoadState"] != "not-found",
 	}
-	// 成功观测 → state 记忆一条(Name=单元名,载荷=回包同一份 ServiceState);best-effort,
-	// 失败只落 stderr,不影响下面的工具返回值。
+	// Successful observation → record one state entry (Name=unit, payload=the same
+	// ServiceState returned); best-effort: failures only go to stderr and never
+	// affect the tool result below.
 	recordServiceState(unit, out.ServiceState)
 	return jsonResult(out), "success", nil
 }
 
-// normalizeUnitName 校验单元名并补全隐式 .service 后缀。拒绝:空串、不匹配
-// 白名单正则(排除 '/'、'\'、shell 元字符、空白、非 ASCII)、补后缀后含 ".."
-// 遍历序列(字符类放行点号,此检查覆盖 "x..service" 等形态)。
-// 一切拒绝都发生在拼 argv 之前——非法名永不抵达 exec。
+// normalizeUnitName validates a unit name and completes the implicit .service
+// suffix. Rejects: empty strings, names not matching the whitelist regex
+// (excluding '/', '\', shell metacharacters, whitespace, non-ASCII), and names
+// containing ".." traversal after suffix completion (the character class allows
+// dots, so this check covers forms like "x..service"). Every rejection happens
+// before argv construction — invalid names never reach exec.
 func normalizeUnitName(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("name 不能为空")
@@ -231,8 +256,9 @@ func normalizeUnitName(name string) (string, error) {
 	return name, nil
 }
 
-// runSystemctlShow argv 直发执行 `systemctl show <unit> --property=...`(逐项
-// 重复 --property;绝不经过 sh -c),输出按 KEY=VALUE 逐行解析。
+// runSystemctlShow runs `systemctl show <unit> --property=...` with direct argv
+// (repeating --property per item; never sh -c) and parses output line by line
+// as KEY=VALUE.
 func runSystemctlShow(ctx context.Context, unit string) (map[string]string, error) {
 	execCtx, cancel := context.WithTimeout(ctx, systemctlTimeout)
 	defer cancel()
@@ -244,8 +270,8 @@ func runSystemctlShow(ctx context.Context, unit string) (map[string]string, erro
 	}
 
 	cmd := exec.CommandContext(execCtx, systemctlBinary, args...)
-	// stdin 置空(→ /dev/null):服务器 stdin 是 JSON-RPC 帧流,
-	// 子进程若继承管道会吞掉未读的协议数据。
+	// Nil stdin (→ /dev/null): the server's stdin is the JSON-RPC frame stream,
+	// and a child inheriting the pipe would swallow unread protocol data.
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -269,15 +295,17 @@ func parseKeyValueLines(out string) map[string]string {
 	return props
 }
 
-// textResult 构造成功结果(单文本块);家族约定:helper 各服务器各持本地副本。
+// textResult builds a success result with a single text block; family
+// convention: each server keeps its own local copy of the helper.
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}
 }
 
-// jsonResult 对应 Python FastMCP 的 json.dumps(..., ensure_ascii=False,
-// indent=2);Go 端用 SetEscapeHTML(false) + SetIndent("  ") 等价实现。
+// jsonResult matches Python FastMCP's json.dumps(..., ensure_ascii=False,
+// indent=2); Go implements it equivalently with SetEscapeHTML(false) +
+// SetIndent("  ").
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -286,12 +314,12 @@ func jsonResult(v any) *mcp.CallToolResult {
 	if err := enc.Encode(v); err != nil {
 		return raisedError("jsonResult", err)
 	}
-	// Encoder.Encode 追加换行,py json.dumps 不带,尾部去除。
+	// Encoder.Encode appends a newline that py json.dumps does not; trim it.
 	return textResult(strings.TrimSuffix(buf.String(), "\n"))
 }
 
-// raisedError 构造 isError=true 的工具错误结果,文本形态与 FastMCP 未捕获异常
-// 转换一致:"Error executing tool <name>: <消息>"。
+// raisedError builds an isError=true tool error whose text matches FastMCP's
+// uncaught-exception conversion: "Error executing tool <name>: <message>".
 func raisedError(tool string, err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error executing tool %s: %v", tool, err)}},

@@ -1,5 +1,6 @@
-// proc 声明面测试:五工具的 schema required 集/中文描述/注解族钉死。
-// 与 main_test.go 分文件同家族惯例:250 纯 LOC 上限。
+// Tool declaration tests for proc: pins the five tools' required schema sets,
+// descriptions, and annotation family. Split from main_test.go per family
+// convention: 250 pure LOC ceiling.
 package main
 
 import (
@@ -51,7 +52,8 @@ func TestProcToolSpecs(t *testing.T) {
 			t.Errorf("%s 注解集应为 只读/非破坏(显式false)/幂等/封闭世界(显式false): %+v", name, a)
 		}
 	}
-	// 参数枚举钉死:proc_fds.kinds 与 proc_listen.proto 的白名单。
+	// Parameter enum pinning: whitelists for proc_fds.kinds and
+	// proc_listen.proto.
 	fdsSchema := findTool(t, session, ctx, "proc_fds").InputSchema.(map[string]any)
 	props := fdsSchema["properties"].(map[string]any)
 	kinds := props["kinds"].(map[string]any)
@@ -78,7 +80,8 @@ func slicesEqualAny(a any, want []any) bool {
 	return true
 }
 
-// findTool 经 tools/list 按名称取回指定工具声明(家族各持本地副本)。
+// findTool retrieves a tool declaration by name via tools/list (each family
+// server keeps its own local copy).
 func findTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string) *mcp.Tool {
 	t.Helper()
 	res, err := session.ListTools(ctx, nil)

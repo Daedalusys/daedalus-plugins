@@ -1,5 +1,7 @@
-// snapshot_backends 的行为测试:探测结论只能来自「候选路径存在 + 版本命令
-// 实际执行」两条证据,命令与文件系统全部经 seam 注入,单测不碰宿主。
+// snapshot_backends behavior tests: a probe conclusion can only come from two
+// pieces of evidence — "candidate path exists + version command actually ran"
+// — and commands and filesystem are injected through seams, so unit tests never
+// touch the host.
 package main
 
 import (
@@ -18,7 +20,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// TestMain 把审计链指向临时文件,避免测试期工具调用尝试写默认 /var/log。
+// TestMain points the audit chain at a temp file so test-period tool calls do
+// not try to write default /var/log.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-snapshot-audit-main-*")
 	if err != nil {
@@ -31,7 +34,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeExec 脚本化命令替身(耗尽后重复最后一步)。
+// fakeExec is a scripted command double (repeats the last step once
+// exhausted).
 type fakeExec struct {
 	calls [][]string
 	steps []fakeStep
@@ -53,7 +57,8 @@ func (f *fakeExec) run(_ context.Context, name string, args []string) (string, s
 	return s.stdout, s.stderr, s.code, s.err
 }
 
-// fakePathSet 返回只认给定路径集合的存在性替身。
+// fakePathSet returns an existence double that recognizes only the given path
+// set.
 func fakePathSet(paths ...string) func(string) bool {
 	set := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
@@ -65,7 +70,8 @@ func fakePathSet(paths ...string) func(string) bool {
 	}
 }
 
-// stubSeams 在测试期内替换存在性探测与命令执行两个 seam。
+// stubSeams replaces the existence probe and command execution seams for the
+// test.
 func stubSeams(t *testing.T, exists func(string) bool, run *fakeExec) {
 	t.Helper()
 	oldExists, oldExec := pathExists, execCommand
@@ -76,7 +82,7 @@ func stubSeams(t *testing.T, exists func(string) bool, run *fakeExec) {
 	t.Cleanup(func() { pathExists, execCommand = oldExists, oldExec })
 }
 
-// connectSession 建立内存内客户端/服务器会话。
+// connectSession creates an in-memory client/server session.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -104,7 +110,7 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callToolJSON 调用工具并把文本块解析为 JSON map。
+// callToolJSON calls a tool and parses the text block as a JSON map.
 func callToolJSON(t *testing.T, session *mcp.ClientSession, ctx context.Context, tool string, args map[string]any) map[string]any {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -125,7 +131,7 @@ func callToolJSON(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	return out
 }
 
-// statusByName 取出指定后端的探测结论。
+// statusByName retrieves the probe conclusion for the named backend.
 func statusByName(t *testing.T, statuses []backendStatus, name string) backendStatus {
 	t.Helper()
 	for _, st := range statuses {
@@ -137,8 +143,8 @@ func statusByName(t *testing.T, statuses []backendStatus, name string) backendSt
 	return backendStatus{}
 }
 
-// TestBackendsAbsentToolingIsNotAssumed 候选全不存在时不得宣布可用,也不得
-// 执行任何命令(没有二进制就没有证据)。
+// TestBackendsAbsentToolingIsNotAssumed: when no candidate exists, availability
+// must not be declared and no command may run (no binary means no evidence).
 func TestBackendsAbsentToolingIsNotAssumed(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{code: 0}}}
 	stubSeams(t, fakePathSet(), fe)
@@ -166,8 +172,9 @@ func TestBackendsAbsentToolingIsNotAssumed(t *testing.T) {
 	}
 }
 
-// TestProbeExecFailureIsUnavailable 二进制存在但 --version 非零退出:不可用,
-// 且证据必须带 rc 与 stderr 首行。
+// TestProbeExecFailureIsUnavailable: binary exists but --version exits
+// non-zero: unavailable, and evidence must include rc and the first stderr
+// line.
 func TestProbeExecFailureIsUnavailable(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{
 		stderr: "rsync: unrecognized option '--version'\nsecond line",
@@ -191,7 +198,8 @@ func TestProbeExecFailureIsUnavailable(t *testing.T) {
 	}
 }
 
-// TestProbeEvidenceIsFirstLineOnly 多行版本输出只取首行,不把整份输出塞进回包。
+// TestProbeEvidenceIsFirstLineOnly: multi-line version output keeps only the
+// first line instead of stuffing the whole output into the response.
 func TestProbeEvidenceIsFirstLineOnly(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{
 		stdout: "btrfs-progs v6.8\nsome extra line\n",
@@ -215,7 +223,8 @@ func TestProbeEvidenceIsFirstLineOnly(t *testing.T) {
 	}
 }
 
-// TestBackendPriorityOrder 钉死推荐优先级:先写的后端优先,不按名字排序。
+// TestBackendPriorityOrder pins recommendation priority: earlier backends win,
+// not name order.
 func TestBackendPriorityOrder(t *testing.T) {
 	var candidates []string
 	for _, probe := range backendProbes {
@@ -230,8 +239,8 @@ func TestBackendPriorityOrder(t *testing.T) {
 	}
 }
 
-// TestSnapshotBackendsPayloadEchoAndValidation 回显省略时补 "/",非法挂载点
-// 在探测前拒绝。
+// TestSnapshotBackendsPayloadEchoAndValidation: echo defaults to "/" when
+// omitted, and invalid mountpoints are rejected before probing.
 func TestSnapshotBackendsPayloadEchoAndValidation(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{code: 0}}}
 	stubSeams(t, fakePathSet(), fe)
@@ -251,7 +260,8 @@ func TestSnapshotBackendsPayloadEchoAndValidation(t *testing.T) {
 	}
 }
 
-// TestSnapshotBackendsToolEndToEnd 工具经 MCP 往返给出四个键。
+// TestSnapshotBackendsToolEndToEnd: the tool returns four keys over an MCP
+// round trip.
 func TestSnapshotBackendsToolEndToEnd(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{stdout: "btrfs-progs v6.8", code: 0}}}
 	stubSeams(t, fakePathSet("/usr/bin/btrfs"), fe)

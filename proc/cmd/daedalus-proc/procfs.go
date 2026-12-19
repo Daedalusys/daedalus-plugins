@@ -1,7 +1,9 @@
-// /proc 只读基元:根目录解析、pid 枚举、stat/status/cmdline 解析、
-// 双采样 CPU 快照与进程树构建。全部经 os.ReadDir/ReadFile/Readlink,
-// 零 exec、零写入;pid 参数一律先验证为正整数再用 strconv.Itoa 拼接,
-// 攻击面不进入路径(动态路径 = 代码生成的整型目录名)。
+// Read-only /proc primitives: root resolution, pid enumeration,
+// stat/status/cmdline parsing, two-sample CPU snapshots, and process-tree
+// building. All access goes through os.ReadDir/ReadFile/Readlink with zero
+// exec and zero writes; pid arguments are validated as positive integers before
+// strconv.Itoa path joins, so input never becomes path components (dynamic
+// paths are code-generated integer directory names).
 package main
 
 import (
@@ -16,23 +18,27 @@ import (
 	"time"
 )
 
-// EnvProcRoot 覆盖 /proc 根目录(测试夹具与容器内挂载点用);指向不存在
-// 或不可读路径时显式报错,绝不静默回落。
+// EnvProcRoot overrides the /proc root (for test fixtures and container
+// mounts); a missing or unreadable target errors explicitly and never falls
+// back silently.
 const EnvProcRoot = "DAEDALUS_PROC_ROOT"
 
 const (
 	defaultProcRoot = "/proc"
-	// userHZ 即 USER_HZ:Linux 主流架构(x86_64/aarch64)恒为 100,
-	// stat 的 utime/stime 以该粒度的 jiffies 计。
+	// userHZ is USER_HZ: 100 on mainstream Linux architectures (x86_64/aarch64),
+	// and stat's utime/stime are in jiffies of this granularity.
 	userHZ = 100
-	// cpuSampleInterval 是 proc_list 双采样间隔;CPU% = Δjiffies/USER_HZ/Δt。
+	// cpuSampleInterval is the proc_list two-sample window;
+	// CPU% = Δjiffies/USER_HZ/Δt.
 	cpuSampleInterval = 100 * time.Millisecond
 )
 
-// ErrNoUsableProcRoot 表示默认与 env 候选均不可读——显式报错。
+// ErrNoUsableProcRoot means both default and env candidates are unreadable;
+// report it explicitly.
 var ErrNoUsableProcRoot = errors.New("proc: /proc 根目录不可读")
 
-// resolveProcRoot 解析链:env 覆盖(必须存在且可读)→ /proc → 显式错误。
+// resolveProcRoot resolution chain: env override (must exist and be
+// readable) → /proc → explicit error.
 func resolveProcRoot() (string, error) {
 	if v := os.Getenv(EnvProcRoot); v != "" {
 		if !usableProcRoot(v) {
@@ -46,8 +52,9 @@ func resolveProcRoot() (string, error) {
 	return defaultProcRoot, nil
 }
 
-// usableProcRoot 要求"可打开且可列目录":普通文件 Open 也成功,
-// 必须用 Readdirnames 判定目录语义;空目录(EOF)算可用。
+// usableProcRoot requires "openable and listable": plain files also open
+// successfully, so directory semantics must be checked with Readdirnames; an
+// empty directory (EOF) counts as usable.
 func usableProcRoot(dir string) bool {
 	f, err := os.Open(dir)
 	if err != nil {
@@ -58,8 +65,9 @@ func usableProcRoot(dir string) bool {
 	return err == nil || errors.Is(err, io.EOF)
 }
 
-// listPIDs 枚举根目录下的数字子目录名并升序返回。不可整体 ReadDir 即报错;
-// 单个 pid 在枚举与读取之间消失(进程退出竞态)由调用方按跳过处理。
+// listPIDs enumerates numeric subdirectory names under root in ascending
+// order. If ReadDir fails, it errors; a pid that vanishes between enumeration
+// and reading (process-exit race) is skipped by callers.
 func listPIDs(root string) ([]int, error) {
 	dirs, err := os.ReadDir(root)
 	if err != nil {
@@ -78,8 +86,9 @@ func listPIDs(root string) ([]int, error) {
 	return pids, nil
 }
 
-// statFields 是 /proc/<pid>/stat 中本视图消费的字段子集。comm 可含空格与
-// 括号,故按最后一个 ')' 切分,后续字段自 state 起按空白序号取。
+// statFields is the subset of /proc/<pid>/stat fields this view consumes. comm
+// may contain spaces and parentheses, so split at the last ')' and index
+// subsequent whitespace-separated fields from state onward.
 type statFields struct {
 	comm  string
 	state string
@@ -96,7 +105,7 @@ func parseStat(data string) (statFields, error) {
 	}
 	f := statFields{comm: data[open+1 : closing]}
 	rest := strings.Fields(data[closing+1:])
-	// rest[0]=state(字段3) rest[1]=ppid(字段4) rest[11]=utime(14) rest[12]=stime(15)
+	// rest[0]=state(field 3) rest[1]=ppid(4) rest[11]=utime(14) rest[12]=stime(15)
 	if len(rest) < 13 {
 		return statFields{}, fmt.Errorf("proc: stat 字段不足: %d", len(rest))
 	}
@@ -115,8 +124,8 @@ func parseStat(data string) (statFields, error) {
 	return f, nil
 }
 
-// parseStatusRSS 抽取 /proc/<pid>/status 的 VmRSS( kB → 字节);
-// 内核线程无该行走零值分支,不是错误。
+// parseStatusRSS extracts VmRSS from /proc/<pid>/status (kB → bytes); kernel
+// threads without that line take the zero branch, which is not an error.
 func parseStatusRSS(data string) int64 {
 	for _, line := range strings.Split(data, "\n") {
 		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
@@ -132,7 +141,8 @@ func parseStatusRSS(data string) int64 {
 	return 0
 }
 
-// readCmdline 读 NUL 分隔命令行并还原参数数组;内核线程该文件为空,返回 nil。
+// readCmdline reads the NUL-separated command line and restores the argv array;
+// kernel threads have an empty file and return nil.
 func readCmdline(path string) ([]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -147,8 +157,9 @@ func readCmdline(path string) ([]string, error) {
 	return argv, nil
 }
 
-// procInfo 是精简进程行:pid/name/ppid/state/cmdline/cpu/mem(jiffies 累计值
-// 一并给出,CPU% 为双采样窗口内的均值)。
+// procInfo is a compact process row: pid/name/ppid/state/cmdline/cpu/mem
+// (cumulative jiffies are included and CPU% is the average over the
+// two-sample window).
 type procInfo struct {
 	PID            int      `json:"pid"`
 	Name           string   `json:"name"`
@@ -160,8 +171,9 @@ type procInfo struct {
 	CPUJiffies     uint64   `json:"cpu_time_jiffies"`
 }
 
-// procSnapshot 单次读取一个 pid 的 stat/status/cmdline;读取失败(含竞态
-// 消失、权限不足)返回 err,由调用方计入跳过数。
+// procSnapshot reads one pid's stat/status/cmdline; failures (race
+// disappearance, insufficient permission) return err and callers count them as
+// skipped.
 func procSnapshot(root string, pid int) (procInfo, statFields, error) {
 	base := filepath.Join(root, strconv.Itoa(pid))
 	st, err := os.ReadFile(filepath.Join(base, "stat"))
@@ -183,8 +195,10 @@ func procSnapshot(root string, pid int) (procInfo, statFields, error) {
 	return info, sf, nil
 }
 
-// scanProcList 双采样生成进程快照列表:第一遍全量读 stat,固定间隔后第二遍
-// 只重读 stat 求 Δjiffies;单进程读取失败静默跳过并计数(竞态是常态)。
+// scanProcList produces process snapshots with two samples: the first pass
+// reads stat for all pids, then after a fixed interval the second pass re-reads
+// only stat to compute Δjiffies; a single process read failure is silently
+// skipped and counted (races are normal).
 func scanProcList(root, filter string) ([]procInfo, int, error) {
 	pids, err := listPIDs(root)
 	if err != nil {
@@ -231,15 +245,16 @@ func procMatches(info procInfo, filter string) bool {
 	return strings.Contains(strings.Join(info.Cmdline, " "), filter)
 }
 
-// treeNode 是 proc_tree 的嵌套节点;Children 按 pid 升序。
+// treeNode is a nested proc_tree node; Children are sorted by ascending pid.
 type treeNode struct {
 	PID      int        `json:"pid"`
 	Name     string     `json:"name"`
 	Children []treeNode `json:"children"`
 }
 
-// buildProcTree 以 rootPID 为根构建进程树。visited 集合防 ppid 环导致的
-// 无限下降(异常 ppid 子树被剪枝,不报错)。
+// buildProcTree builds the process tree rooted at rootPID. The visited set
+// prevents infinite descent from ppid cycles (abnormal ppid subtrees are pruned
+// without error).
 func buildProcTree(root string, rootPID int) (*treeNode, int, error) {
 	pids, err := listPIDs(root)
 	if err != nil {

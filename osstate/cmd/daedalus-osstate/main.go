@@ -1,11 +1,14 @@
-// Command daedalus-osstate 是操作系统状态能力 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-osstate is the OS state capability MCP server (stdio
+// JSON-RPC, read-only).
 //
-// 提供 2 个工具(os_state / filesystem_info):读取 os-release 文本与
-// /proc/self/mountinfo 文本,并按固定绝对路径候选表 stat 探测包管理器与 init。
-// 零 exec、零写入:不建、不改、不删任何文件,也不改变系统状态。
+// It provides two tools (os_state / filesystem_info): reads os-release text and
+// /proc/self/mountinfo text, and stats a fixed absolute-path candidate table to
+// detect package managers and init. Zero exec, zero writes: it never creates,
+// modifies, or deletes any file and never changes system state.
 //
-// 探测走固定绝对路径候选表而非 PATH 搜索:宿主 PATH 不可控,且每条候选路径
-// 都要能在 manifest 的 permissions 里逐条声明,才能被宿主沙箱如实授权。
+// Probing uses fixed absolute-path candidate tables rather than PATH search:
+// host PATH is uncontrollable, and each candidate path must be declarable
+// individually in manifest permissions before the host sandbox can grant it.
 package main
 
 import (
@@ -30,27 +33,31 @@ import (
 
 const serverName = "daedalus-osstate"
 
-// newSysinfoService 构造发行版采集器;root 生产恒为 "/",测试重定向到临时目录,
-// 保证单测永不读宿主 /etc。
+// newSysinfoService builds the distro collector; production always uses root
+// "/", and tests redirect to a temp dir so unit tests never read host /etc.
 var newSysinfoService = func(root string) *sysinfo.Service {
 	return sysinfo.NewService(nil, root, nil)
 }
 
-// pathExists 只做存在性探测:不打开、不执行。放包级变量是为了让测试用内存集合
-// 替换它(快照插件同款),而不是去 mock 整棵宿主文件树。
+// pathExists only probes existence: it does not open or execute. It is a
+// package variable so tests can replace it with an in-memory set (same as the
+// snapshot plugin) instead of mocking the whole host filesystem.
 var pathExists = func(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
 }
 
-// readFile 是唯一读取文件内容的入口;测试注入内存内容,单测永不读宿主 /proc。
+// readFile is the only entry point for reading file contents; tests inject
+// in-memory content so unit tests never read host /proc.
 var readFile = func(p string) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-// recordAudit 追加一条哈希链审计条目(只读工具,尽力而为,失败仅留一行
-// stderr 警告)。采集故障折叠进回包的 error 键而非错误结果,故成功按
-// "success" 记录;仅当结果本身 isError(如序列化失败)按 "error"。
+// recordAudit appends a hash-chain audit entry (read-only tool, best effort;
+// failures only leave a one-line stderr warning). Collection failures fold into
+// the response's error key rather than an error result, so success is recorded
+// as "success"; only a result that is itself isError (e.g. serialization
+// failure) is recorded as "error".
 func recordAudit(tool string, res *mcp.CallToolResult) {
 	outcome := "success"
 	args := map[string]any{}
@@ -80,7 +87,8 @@ func recordAudit(tool string, res *mcp.CallToolResult) {
 	}
 }
 
-// shortText 截取错误文本,防超大载荷灌进哈希链。
+// shortText truncates error text so oversized payloads cannot flood the hash
+// chain.
 func shortText(s string) string {
 	const maxRunes = 200
 	r := []rune(s)
@@ -90,22 +98,25 @@ func shortText(s string) string {
 	return string(r)
 }
 
-// emptyIn 是无参工具的输入类型(客户端 arguments 必须是 JSON 对象)。
+// emptyIn is the input type for no-argument tools (client arguments must be a
+// JSON object).
 type emptyIn struct{}
 
-// filesystemIn 是 filesystem_info 的入参:待查询的挂载点,省略时只查根挂载点。
+// filesystemIn is the filesystem_info input: mountpoints to query, defaulting
+// to the root mountpoint only.
 type filesystemIn struct {
 	Mountpoints []string `json:"mountpoints,omitempty"`
 }
 
-// noArgsSchema 对应 FastMCP 对无参工具生成的 {"type": "object"} 输入模式。
+// noArgsSchema matches FastMCP's {"type": "object"} input schema for
+// no-argument tools.
 var noArgsSchema = &jsonschema.Schema{Type: "object"}
 
 func main() {
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors after Run returns go to
+	// stderr to keep stdout's JSON-RPC stream intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -115,9 +126,10 @@ func main() {
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes clean termination: a client disconnect on stdin
+// (context.Canceled / EOF) and the SDK-internal jsonrpc2.ErrServerClosing
+// ("server is closing: ..."). ErrServerClosing lives in an internal package and
+// cannot be matched with errors.Is, so it is classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -131,8 +143,9 @@ func newServer() *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk 的 DestructiveHint/OpenWorldHint 为 *bool 且 SDK 未导出取址助手,
-	// 按实证形态用局部变量取址(只读工具必然非破坏性、封闭世界)。
+	// go-sdk exposes DestructiveHint/OpenWorldHint as *bool without an
+	// address-taking helper, so take the address of locals (read-only tools are
+	// necessarily non-destructive and closed-world).
 	nonDestructive := false
 	closedWorld := false
 	annotations := &mcp.ToolAnnotations{
@@ -194,8 +207,9 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// jsonResult 对应 Python FastMCP 的 json.dumps(..., ensure_ascii=False,
-// indent=2);Go 端用 SetEscapeHTML(false) + SetIndent("  ") 等价实现。
+// jsonResult matches Python FastMCP's json.dumps(..., ensure_ascii=False,
+// indent=2); Go implements it equivalently with SetEscapeHTML(false) +
+// SetIndent("  ").
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -204,7 +218,7 @@ func jsonResult(v any) *mcp.CallToolResult {
 	if err := enc.Encode(v); err != nil {
 		return toolError(err)
 	}
-	// Encoder.Encode 追加换行,py json.dumps 不带,尾部去除。
+	// Encoder.Encode appends a newline that py json.dumps does not; trim it.
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSuffix(buf.String(), "\n")}},
 	}

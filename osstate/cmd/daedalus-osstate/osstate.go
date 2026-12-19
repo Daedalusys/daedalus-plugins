@@ -2,24 +2,27 @@ package main
 
 import "strings"
 
-// distroInfo 是 os-release 里我们关心的三个字段。
+// distroInfo is the three fields we care about from os-release.
 type distroInfo struct {
 	ID         string `json:"id"`
 	VersionID  string `json:"version_id"`
 	PrettyName string `json:"pretty_name"`
 }
 
-// packageManager 是命中的包管理器及其二进制绝对路径。
+// packageManager is the detected package manager and its absolute binary path.
 type packageManager struct {
 	Name   string `json:"name"`
 	Binary string `json:"binary"`
 }
 
-// packageManagerCandidates 是包管理器候选表,顺序即优先级:同一宿主可能同时
-// 存在多个包管理器(迁移期并存的 dnf 与 yum 是常见形态),固定顺序让结果稳定。
+// packageManagerCandidates is the package manager candidate table, in priority
+// order: a host may have several package managers at once (dnf and yum
+// coexisting during migration is common), and a fixed order keeps results
+// stable.
 //
-// 这些路径只做 stat 存在性探测,从不打开文件内容,因此不进 manifest 的
-// permissions.read —— read 只声明内容会被读取的路径。
+// These paths are only stat existence probes and never open file contents, so
+// they do not go into manifest permissions.read — read only declares paths whose
+// contents are read.
 var packageManagerCandidates = []struct {
 	Name  string
 	Paths []string
@@ -31,11 +34,13 @@ var packageManagerCandidates = []struct {
 	{Name: "apk", Paths: []string{"/usr/sbin/apk", "/usr/bin/apk", "/sbin/apk", "/bin/apk"}},
 }
 
-// initSystemdPath 是 systemd 的运行期标志目录:目录存在即 systemd 在跑。
+// initSystemdPath is systemd's runtime marker directory: its existence means
+// systemd is running.
 const initSystemdPath = "/run/systemd/system"
 
-// detectPackageManager 按候选表顺序返回第一个命中的包管理器;全不命中时给
-// unknown —— 证据不足时写 unknown 比猜一个更有用。
+// detectPackageManager returns the first package manager hit in candidate
+// order; when none match it returns unknown — with insufficient evidence,
+// writing unknown is more useful than guessing.
 func detectPackageManager(exists func(string) bool) packageManager {
 	for _, cand := range packageManagerCandidates {
 		for _, p := range cand.Paths {
@@ -47,7 +52,8 @@ func detectPackageManager(exists func(string) bool) packageManager {
 	return packageManager{Name: "unknown"}
 }
 
-// detectInit 只认 systemd 一个 init:除 /run/systemd/system 之外一律 unknown。
+// detectInit recognizes only systemd as init: anything other than
+// /run/systemd/system is unknown.
 func detectInit(exists func(string) bool) string {
 	if exists(initSystemdPath) {
 		return "systemd"
@@ -55,8 +61,9 @@ func detectInit(exists func(string) bool) string {
 	return "unknown"
 }
 
-// osStatePayload 组装 os_state 回包。发行版读不到时(SDK 给的是带 error 键的
-// map)整包退化为 error 键,不抛 MCP 错误 —— 与 sysinfo 的 error-key 约定一致。
+// osStatePayload builds the os_state response. When distro is unreadable (the
+// SDK returns a map with an error key), the whole payload degrades to an error
+// key instead of an MCP error — matching sysinfo's error-key convention.
 func osStatePayload(osr map[string]any) map[string]any {
 	if errVal, ok := osr["error"]; ok {
 		return map[string]any{"error": errVal}
@@ -72,7 +79,8 @@ func osStatePayload(osr map[string]any) map[string]any {
 	}
 }
 
-// osReleaseField 取 os-release 的一个字段;缺失或类型不符时给空串。
+// osReleaseField gets one os-release field; missing or wrong-typed values
+// return an empty string.
 func osReleaseField(osr map[string]any, key string) string {
 	v, ok := osr[key].(string)
 	if !ok {

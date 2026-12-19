@@ -1,5 +1,6 @@
-// 条件派生测试:ActiveState → Ready 的映射、只读查询回包的可重放性,以及
-// service.query 里 Conditions 真实在场(不是类型上存在、运行时为空)。
+// Condition derivation tests: the ActiveState → Ready mapping, replayability
+// of read-only query responses, and that Conditions are actually present in
+// service.query (not just in the type and empty at runtime).
 package main
 
 import (
@@ -9,8 +10,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// TestDeriveConditions 钉派生表:active→True、其余一律 False;Reason 取 SubState
-// 原文;缺键不造值(空串照常回),转换时刻恒零。
+// TestDeriveConditions pins the derivation table: active→True and everything
+// else False; Reason carries raw SubState; missing keys do not fabricate values
+// (empty string is still returned), and transition time stays zero.
 func TestDeriveConditions(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -41,9 +43,11 @@ func TestDeriveConditions(t *testing.T) {
 	}
 }
 
-// TestServiceQuery_CarriesConditions 端到端:夹具报 ActiveState=inactive,断言回包
-// Conditions 里有 Ready=False(反造假:只加类型不写入的 handler 必然在此失败)。
-// 顺带钉可重放性:同一夹具两次调用,回包字节必须逐字相等。
+// TestServiceQuery_CarriesConditions end-to-end: the fixture reports
+// ActiveState=inactive, asserting the response's Conditions contain Ready=False
+// (anti-fake: a handler that only adds the type without populating it fails
+// here). Also pins replayability: two calls with the same fixture must return
+// byte-identical responses.
 func TestServiceQuery_CarriesConditions(t *testing.T) {
 	fakeSystemctl(t, happyFixtureOutput)
 	session, ctx := connectSession(t)

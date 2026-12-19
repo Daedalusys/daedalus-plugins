@@ -1,25 +1,30 @@
-// 条件派生:把 service.query 读到的 systemctl 原文属性抬成对象模型的 Conditions。
+// Condition derivation: lift the raw systemctl properties read by
+// service.query into object-model Conditions.
 //
-// Properties 是证据原文,Conditions 是它之上的派生语义层,后者不替代前者。
-// 派生是纯本地计算:零新增子进程、零新增白名单键。
+// Properties are the raw evidence; Conditions are a derived semantic layer on
+// top and do not replace them. Derivation is purely local computation: no
+// extra subprocesses and no new whitelist keys.
 package main
 
 import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// conditionReady 是 service 资源唯一的派生条件类型:单元是否处于 active。
-// LoadState 不派生条件 —— 存在性由回包的 exists 位表达;not-found 时 SubState=dead,
-// Ready=False 仍是诚实观测。
+// conditionReady is the only derived condition type for service resources:
+// whether the unit is active. LoadState does not derive a condition — existence
+// is expressed by the response's exists field; when not-found, SubState=dead
+// and Ready=False is still an honest observation.
 const conditionReady = "Ready"
 
-// deriveConditions 从观测属性派生条件列表。Reason 取 SubState 原文,让消费方
-// 不必回头解析 Properties。
+// deriveConditions derives the condition list from observed properties. Reason
+// carries the raw SubState so consumers do not have to re-parse Properties.
 //
-// LastTransitionTime 恒留零值:单次只读观测没有"状态何时变的"这个事实来源,
-// 编一个观测时刻进去等于伪造转换时间,还会让同一单元的两次查询回包字节不同
-// (只读查询必须可重放比对)。观测时刻的正当载体是 state.jsonl 的 observed_at;
-// 真实转换时刻的执行面来源是事务 apply。
+// LastTransitionTime stays zero: a single read-only observation has no source
+// of truth for "when did the state change", and inventing an observation
+// timestamp would fake a transition time and make two queries for the same
+// unit return different bytes (read-only queries must be replay-comparable).
+// The proper carrier for observation time is state.jsonl's observed_at; the
+// execution-side source for a real transition time is a transaction apply.
 func deriveConditions(props map[string]string) []objectmodel.Condition {
 	status := objectmodel.ConditionFalse
 	if props["ActiveState"] == "active" {

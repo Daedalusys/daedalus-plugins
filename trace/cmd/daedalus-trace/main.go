@@ -1,12 +1,16 @@
-// Command daedalus-trace 是审计链回放视图 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-trace is the audit-chain replay view MCP server (stdio
+// JSON-RPC, read-only).
 //
-// 把现有 audit.jsonl 渲染成可读的工具调用时间线:trace_session(按调用者
-// 身份)/ trace_tool(按工具名)/ trace_tx(单事务完整回放)/ trace_summary
-// (总体统计)。视图层与写入层职责切分:本服务器只读不改,完整性校验
-// (哈希链重算)是 daedalus-audit verify 的职责。
+// It renders existing audit.jsonl as a readable tool-call timeline:
+// trace_session (by caller identity) / trace_tool (by tool name) / trace_tx
+// (full replay of one transaction) / trace_summary (overall stats). The view
+// layer is separated from the writer: this server is read-only and never
+// mutates; integrity verification (hash-chain recomputation) belongs to
+// daedalus-audit verify.
 //
-// 安全边界:零 exec、零写入;过滤值是纯字符串等值比较,永不进入 argv 或
-// 路径拼接;数据源路径解析链固定(env → /var/log/daedalus → $HOME 兜底)。
+// Security boundary: zero exec, zero writes; filter values are plain string
+// equality and never enter argv or path joins; the data-source path resolution
+// chain is fixed (env → /var/log/daedalus → $HOME fallback).
 package main
 
 import (
@@ -32,22 +36,24 @@ const serverName = "daedalus-trace"
 func main() {
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors after Run returns go to
+	// stderr to keep stdout's JSON-RPC stream intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !isCleanShutdown(err) {
 		fmt.Fprintf(os.Stderr, "%s server error: %v\n", serverName, err)
-		// 家族统一纪律:非正常结束必须非零退出——宿主据此判定子服务器
-		// 死亡并重启;静默退 0 会把启动失败伪装成"干净关闭"。
+		// Family-wide rule: abnormal termination must exit non-zero so the host
+		// can detect that the child server died and restart it; silently exiting 0
+		// would disguise a startup failure as a clean shutdown.
 		os.Exit(1)
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes clean termination: a client disconnect on stdin
+// (context.Canceled / EOF) and the SDK-internal jsonrpc2.ErrServerClosing
+// ("server is closing: ..."). ErrServerClosing lives in an internal package and
+// cannot be matched with errors.Is, so it is classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -55,8 +61,9 @@ func isCleanShutdown(err error) bool {
 	return strings.HasPrefix(err.Error(), "server is closing")
 }
 
-// paginationProps 是 trace_session/trace_tool 共享的时间界+游标+条数上限
-// 可选参数集(镜像两工具同构的分页面;required 由各工具单独追加)。
+// paginationProps is the optional time-bound + cursor + limit parameter set
+// shared by trace_session/trace_tool (the two tools have the same pagination
+// surface; required is appended per tool).
 func paginationProps() map[string]*jsonschema.Schema {
 	return map[string]*jsonschema.Schema{
 		"since":  {Type: "string", Description: "RFC3339 时间下界(含),省略则不限制。"},
@@ -72,8 +79,9 @@ func newServer() *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk 的 DestructiveHint/OpenWorldHint 为 *bool 且 SDK 未导出取址
-	// 助手,按实证形态用局部变量取址(只读视图必然非破坏性、封闭世界)。
+	// go-sdk exposes DestructiveHint/OpenWorldHint as *bool without an
+	// address-taking helper, so take the address of locals (read-only views are
+	// necessarily non-destructive and closed-world).
 	nonDestructive := false
 	closedWorld := false
 	annotations := &mcp.ToolAnnotations{
@@ -144,14 +152,16 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// textResult 构造成功结果(单文本块);家族约定:helper 各服务器各持本地副本。
+// textResult builds a success result with a single text block; family
+// convention: each server keeps its own local copy of the helper.
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}
 }
 
-// jsonResult 输出 indent=2、不转义 HTML 的 JSON 文本块(家族统一形态)。
+// jsonResult emits an indented JSON text block without HTML escaping (the
+// uniform family shape).
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -163,8 +173,8 @@ func jsonResult(v any) *mcp.CallToolResult {
 	return textResult(strings.TrimSuffix(buf.String(), "\n"))
 }
 
-// raisedError 构造 isError=true 的工具错误结果,文本形态与家族其余
-// 服务器一致:"Error executing tool <name>: <消息>"。
+// raisedError builds an isError=true tool error whose text matches the rest of
+// the family servers: "Error executing tool <name>: <message>".
 func raisedError(tool string, err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error executing tool %s: %v", tool, err)}},
