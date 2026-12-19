@@ -1,9 +1,11 @@
 package main
 
-// kinds_test.go —— kind 描述表的契约:适配器、动词表、名称门、作用域与 argv。
+// kinds_test.go — the kind descriptor table contract: adapter, verb table, name gates,
+// scope, and argv.
 //
-// 期望值一律写字面量:用例要能证明契约,而不是证明实现自己跟自己对得上。
-// 三种 kind 共用一张表,所以这里的断言对每一个 kind 逐条成立。
+// Expected values are written as literals: the test must prove the contract, not that the
+// implementation agrees with itself. All three kinds share one table, so assertions here hold
+// per kind.
 
 import (
 	"testing"
@@ -11,8 +13,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// TestLookupKindTable:三种 kind 各自认一个适配器;表外的 kind(package/policy)
-// 一律不接 —— "不认识就不做"。
+// TestLookupKindTable: each of the three kinds maps to its own adapter; kinds outside the
+// table (package/policy) are never accepted — "unknown means do nothing".
 func TestLookupKindTable(t *testing.T) {
 	cases := []struct {
 		kind    string
@@ -45,7 +47,7 @@ func TestLookupKindTable(t *testing.T) {
 	}
 }
 
-// TestKindVerbTables:期望状态→动作的映射逐 kind 冻结;表外值一律失败。
+// TestKindVerbTables: the desired-state→action mapping is frozen per kind; out-of-table values always fail.
 func TestKindVerbTables(t *testing.T) {
 	cases := []struct {
 		kind  string
@@ -77,7 +79,7 @@ func TestKindVerbTables(t *testing.T) {
 			}
 		}
 	}
-	// 本批不接的状态:表外值取不到动词。
+	// States not accepted in this batch: out-of-table values yield no verb.
 	for _, c := range []struct{ kind, desiredState string }{
 		{kindTask, "absent"},
 		{kindContainer, "present"},
@@ -91,8 +93,8 @@ func TestKindVerbTables(t *testing.T) {
 	}
 }
 
-// TestKindNameGates:名称门逐 kind 冻结。三种 kind 都不做隐式补后缀 ——
-// 观测、提议、执行必须吃同一个字符串。
+// TestKindNameGates: name gates are frozen per kind. None of the three kinds append a suffix
+// implicitly — observation, proposal, and execution must consume the same string.
 func TestKindNameGates(t *testing.T) {
 	cases := []struct {
 		kind   string
@@ -141,8 +143,9 @@ func TestKindNameGates(t *testing.T) {
 	}
 }
 
-// TestKindScopeStrings:作用域串逐 kind 冻结,且必须能被 autonomy.ParseScope
-// 解析回同一个 Scope —— 域只挂在 systemd 上,container 的作用域恒三段。
+// TestKindScopeStrings: scope strings are frozen per kind and must parse back through
+// autonomy.ParseScope to the same Scope — domain hangs only on systemd, container scope is
+// always three segments.
 func TestKindScopeStrings(t *testing.T) {
 	cases := []struct {
 		kind         string
@@ -186,7 +189,7 @@ func TestKindScopeStrings(t *testing.T) {
 	}
 }
 
-// TestKindArgvShapes:argv 逐 kind 冻结 —— 它就是被批准、被指纹、被反解的那一条。
+// TestKindArgvShapes: argv is frozen per kind — it is what gets approved, fingerprinted, and parsed back.
 func TestKindArgvShapes(t *testing.T) {
 	cases := []struct {
 		kind         string
@@ -218,7 +221,7 @@ func TestKindArgvShapes(t *testing.T) {
 				t.Fatalf("kind %q 的 argv = %v, 期望 %v", c.kind, argv, c.want)
 			}
 		}
-		// 表外期望状态取不到 argv。
+		// Out-of-table desired states yield no argv.
 		if _, ok := spec.Argv("__out_of_table__", c.name); ok {
 			t.Fatalf("kind %q 的表外期望状态不该取到 argv", c.kind)
 		}

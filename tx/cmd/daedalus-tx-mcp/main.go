@@ -1,9 +1,10 @@
-// Command daedalus-tx-mcp 是受控变更通道的 MCP 服务器(stdio JSON-RPC)。
+// Command daedalus-tx-mcp is the MCP server (stdio JSON-RPC) for the controlled-change channel.
 //
-// 本插件是 MCP 侧唯一的写入口:tx_preview 只读地回答"能不能改、会跑哪条 argv",
-// tx_apply / tx_rollback 才执行;真正的变更由 core 的 daedalus-tx CLI 事务落地。
-// 档位表与危险名单在启动时各读一次 —— 改档位表后必须重启,否则同一进程内规则
-// 前后不一致,审计里的 tier 就无法复现。
+// This plugin is the only write entry on the MCP side: tx_preview only answers "can this
+// change, and which argv would run", while tx_apply / tx_rollback execute; actual changes
+// land through core's daedalus-tx CLI transactions. The tier table and high-risk list are
+// read once at startup — restart after editing the tier table, otherwise rules in one process
+// become inconsistent and audit tiers are not reproducible.
 package main
 
 import (
@@ -22,9 +23,9 @@ import (
 )
 
 const (
-	// serverName 同时是 MCP Implementation.Name 与审计 identity。
+	// serverName is both the MCP Implementation.Name and the audit identity.
 	serverName = "daedalus.tx"
-	// exitStartupFailure 是启动期配置事故的退出码(与 daedalus-tx CLI 的用法错同码)。
+	// exitStartupFailure is the exit code for startup config incidents (same code as daedalus-tx CLI usage errors).
 	exitStartupFailure = 2
 )
 
@@ -32,8 +33,8 @@ func main() {
 	os.Exit(run())
 }
 
-// run 返回进程退出码:档位表读坏 ⇒ 2(fail-closed 拒启);服务器异常结束 ⇒ 1。
-// 拆出来是为了让测试以子进程方式断言启动期行为。
+// run returns the process exit code: unreadable tier table ⇒ 2 (fail-closed refusal);
+// server abnormal exit ⇒ 1. Extracted so tests can assert startup behavior via a subprocess.
 func run() int {
 	cfg, err := loadRuntime(os.Stderr)
 	if err != nil {
@@ -46,15 +47,17 @@ func run() int {
 
 	if err := newServer(cfg).Run(ctx, &mcp.StdioTransport{}); err != nil && !isCleanShutdown(err) {
 		fmt.Fprintf(os.Stderr, "%s server error: %v\n", serverName, err)
-		// 家族统一纪律:非正常结束必须非零退出,宿主据此判定子服务器死亡并重启;
-		// 静默退 0 会把启动失败伪装成"干净关闭"。
+		// Family-wide discipline: abnormal exit must return non-zero so the host can detect the
+		// child server died and restart it; exiting 0 silently would disguise a startup failure
+		// as a clean shutdown.
 		return 1
 	}
 	return 0
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing。后者位于 internal 包无法 errors.Is,按前缀归类。
+// isCleanShutdown decides "normal end": stdin client disconnect (context.Canceled / EOF) and
+// the SDK's internal jsonrpc2.ErrServerClosing. The latter is in an internal package and
+// cannot be matched with errors.Is, so classify by prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -62,12 +65,12 @@ func isCleanShutdown(err error) bool {
 	return strings.HasPrefix(err.Error(), "server is closing")
 }
 
-// textResult 构造成功结果(单文本块);家族约定:helper 各服务器各持本地副本。
+// textResult builds a success result (single text block); family convention: each server keeps its own local copy of helpers.
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
-// jsonResult 输出 indent=2、不转义 HTML 的 JSON 文本块(家族统一形态)。
+// jsonResult emits a JSON text block with indent=2 and no HTML escaping (family-wide shape).
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -79,7 +82,7 @@ func jsonResult(v any) *mcp.CallToolResult {
 	return textResult(strings.TrimSuffix(buf.String(), "\n"))
 }
 
-// raisedError 构造 isError=true 的工具错误结果,文本形态与家族其余服务器一致。
+// raisedError builds an isError=true tool error result; text shape matches the rest of the family's servers.
 func raisedError(tool string, err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error executing tool %s: %v", tool, err)}},
@@ -87,7 +90,7 @@ func raisedError(tool string, err error) *mcp.CallToolResult {
 	}
 }
 
-// errorResult 把结构化拒绝写成 isError 结果:客户端按 error 字段分支,不靠字符串匹配。
+// errorResult renders a structured rejection as an isError result: clients branch on the error field rather than string matching.
 func errorResult(serr *structuredError) *mcp.CallToolResult {
 	res := jsonResult(serr)
 	res.IsError = true

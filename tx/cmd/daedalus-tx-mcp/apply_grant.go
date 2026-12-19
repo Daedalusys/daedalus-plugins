@@ -1,16 +1,18 @@
-// apply_grant.go —— 第二档的条子消费:读文件、按文件属主判定签发者、按执行者判定
-// 归属、记账后放行。
+// apply_grant.go — tier-2 grant consumption: read the file, determine the issuer from the
+// file owner, determine executor ownership, then account for usage before allowing.
 //
-// 校验的唯一权威在消费侧:签发命令签完那一刻的结论不算数,这里按"文件属主 +
-// 签发者名单 + 上限 + 覆盖关系 + 用量 + 执行者绑定"重新判一遍。JSON 里的
-// issued_by 只是线索。
+// The consuming side is the sole authority for validation: the conclusion at issuance time
+// does not count; here everything is re-checked against "file owner + issuer allowlist +
+// limits + coverage + usage + executor binding". issued_by in the JSON is only a clue.
 //
-// 单次性:SDK 只给"读计数"与"追加计数"两个原语,没有"检查+占用"的原子操作,
-// 所以"折叠 → 判定 → 记账"三步由本进程的同一把互斥锁串起来。跨进程并发不支持:
-// 同一台机器只应有一个 daedalus-tx-mcp 实例(多实例会让内存计数各自为政)。
+// One-shot use: the SDK offers only "read counts" and "append count" primitives, with no
+// atomic check-and-claim, so "fold → decide → account" is serialized by the same process
+// mutex. Cross-process concurrency is unsupported: a machine should run only one
+// daedalus-tx-mcp instance (multiple instances would keep separate in-memory counts).
 //
-// 残留语义:**max_uses 是速率限制,不是安全边界** —— 能写用量账本的用户可以
-// 少记,账本被自行截断即可归零。真正的边界是作用域 + TTL + 签发者上限。
+// Residual semantics: **max_uses is a rate limit, not a security boundary** — a user who
+// can write the usage ledger can under-record, and truncating the ledger resets it to zero.
+// The real boundaries are scope + TTL + issuer limits.
 package main
 
 import (
@@ -30,25 +32,25 @@ import (
 )
 
 const (
-	// defaultGrantsDir 是条子目录的生产位置(与签发命令同一常量口径)。
+	// defaultGrantsDir is the production location of the grant directory (same constant as the issuance command).
 	defaultGrantsDir = "/run/daedalus/grants"
-	// envGrantsDir 覆盖条子目录(测试隔离用);空值视为未设置。
+	// envGrantsDir overrides the grant directory (for test isolation); empty means unset.
 	envGrantsDir = "DAEDALUS_GRANTS_DIR"
-	// maxGrantFileBytes 给条子文件设上限:目录对签发者组可写,不设上限就等于
-	// 让消费侧按写入方指定的大小整份读入。
+	// maxGrantFileBytes caps a grant file: the directory is group-writable by issuers, and
+	// without a cap the consuming side would read whatever size the writer chooses.
 	maxGrantFileBytes = 64 << 10
 )
 
-// errGrantExhausted 把"次数用完"与"记账失败"区分开:前者是正常拒绝,后者是故障。
+// errGrantExhausted distinguishes "uses exhausted" from "accounting failed": the former is a normal rejection, the latter a fault.
 var errGrantExhausted = errors.New("条子已用尽")
 
-// 执行者身份取进程 euid:它就是 systemctl --user 实际以之行动的身份(MCP 是
-// stdio 子进程,继承客户端 uid,不是 systemd 单元用户)。
-// 做成变量是为了测试能换一个身份(非 root 测试进程造不出"别人的文件")。
+// The executor identity is the process euid: that is the identity systemctl --user actually
+// acts as (the MCP server is a stdio child inheriting the client uid, not a systemd unit user).
+// It is a variable so tests can swap identities (a non-root test process cannot create "someone else's file").
 var executorUID = uint32(os.Geteuid())
 
-// executorName 只作展示(条子文件里的 for_user、拒绝体与清单里的名字)。
-// 判定一律以 executorUID 为准:账号名会改、会被复用,uid 不会。
+// executorName is for display only (for_user in the grant file, names in rejections and listings).
+// All decisions use executorUID: account names can change or be reused, uids do not.
 var executorName = lookupUserName(executorUID)
 
 func grantsDir() string {
@@ -58,8 +60,9 @@ func grantsDir() string {
 	return defaultGrantsDir
 }
 
-// grantPath 拼条子文件路径。id 来自客户端,触碰路径之前先过形状门,并复核解析后
-// 仍在条子目录内 —— 一个 ".." 就能把"读条子"变成"读任意 JSON"。
+// grantPath builds the grant file path. id comes from the client: validate its shape before
+// touching the filesystem and confirm the resolved path stays inside the grant directory — a
+// single ".." would turn "read a grant" into "read arbitrary JSON".
 func grantPath(dir, id string) (string, error) {
 	if err := validateGrantID(id); err != nil {
 		return "", err
@@ -71,7 +74,7 @@ func grantPath(dir, id string) (string, error) {
 	return path, nil
 }
 
-// validateGrantID 与 SDK 的条子 id 门同款:不许路径分隔符/相对记号/控制字符。
+// validateGrantID matches the SDK grant-id gate: no path separators, relative markers, or control characters.
 func validateGrantID(id string) error {
 	switch {
 	case id == "":
@@ -91,8 +94,9 @@ func validateGrantID(id string) error {
 	return nil
 }
 
-// consumeGrant 完成一次条子消费:读 → Parse → 执行者绑定 → Authorize → Covers →
-// 未过期 → 记账。返回 nil 表示"可以执行且用量已记上";返回拒绝表示一步都不许动。
+// consumeGrant performs one grant consumption: read → Parse → executor binding → Authorize →
+// Covers → not expired → accounting. Returning nil means "may execute and usage is recorded";
+// a rejection means nothing may happen.
 func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, now time.Time) *applyRejection {
 	path, err := grantPath(grantsDir(), grantID)
 	if err != nil {
@@ -101,7 +105,7 @@ func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, no
 
 	ownerUID, ownerName, data, err := readGrantFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		// 撤销 = 删文件:这与"根本没传条子"必须给出不同理由。
+		// Revocation = deleting the file: this must get a different reason than "no grant supplied".
 		return &applyRejection{
 			Error:  codeGrantRevoked,
 			Reason: "条子不存在(可能已被撤销)",
@@ -116,7 +120,7 @@ func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, no
 	if err != nil {
 		return &applyRejection{Error: codeGrantInvalid, Reason: "条子文件无法解析", Detail: shortErrText(err)}
 	}
-	// 文件名与内容 id 不一致:两份事实源对不上,不能挑一份信。
+	// Filename and content id differ: the two sources of truth disagree, so do not trust either.
 	if g.ID != grantID {
 		return &applyRejection{
 			Error:  codeGrantInvalid,
@@ -125,8 +129,9 @@ func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, no
 		}
 	}
 
-	// 先回答"这跟我有没有关系",再回答"它本身有没有效":一条别人的过期条子
-	// 应该报"不是给你的",而不是把别人的有效期细节讲给越权者听。
+	// Answer "is this related to me" before "is it valid": someone else's expired grant
+	// should report "not for you" rather than leak validity details of another user's grant
+	// to an unauthorized caller.
 	if err := grant.BindExecutor(g, ownerUID, ownerName, executorUID, executorName); err != nil {
 		return &applyRejection{Error: codeGrantForOtherUser, Reason: "条子不是给你的", Detail: err.Error()}
 	}
@@ -142,8 +147,8 @@ func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, no
 			Detail:        "条子签的是别的动作或别的对象;参数变了就是新动作,需要重新签发",
 		}
 	}
-	// Authorize 已判过有效期;这里再显式判一次,免得将来改动 Authorize 的顺序时
-	// 过期条子被静默放行。
+	// Authorize already checked expiry; check explicitly again so a future ordering change
+	// in Authorize cannot silently let an expired grant through.
 	if g.Expired(now) {
 		return &applyRejection{Error: codeGrantExpired, Reason: "条子已过期", Detail: "请重新签发"}
 	}
@@ -156,14 +161,14 @@ func consumeGrant(cfg *autonomy.Config, grantID string, scope autonomy.Scope, no
 				Detail: fmt.Sprintf("该条子已用满 %d 次;需要新条子", g.MaxUses),
 			}
 		}
-		// 记不上就不执行:先做后记等于条子可以无限用。
+		// No record, no execution: executing before recording would make a grant infinitely usable.
 		return &applyRejection{Error: codeGrantUsageFailed, Reason: "条子用量记账失败,拒绝执行", Detail: shortErrText(err)}
 	}
 	return nil
 }
 
-// authorizeRejection 把 Authorize 的失败翻译成可区分的理由。Authorize 没有哨兵
-// 错误,所以这里按它自己的闸门顺序复判一次(全局上限 → 过期 → 签发者)。
+// authorizeRejection translates an Authorize failure into a distinguishable reason. Authorize
+// exposes no sentinel errors, so re-evaluate in its own gate order (global limits → expiry → issuer).
 func authorizeRejection(g *grant.Grant, now time.Time, cause error) *applyRejection {
 	switch {
 	case g.MaxUses > grant.GlobalMaxUses:
@@ -177,9 +182,9 @@ func authorizeRejection(g *grant.Grant, now time.Time, cause error) *applyReject
 	}
 }
 
-// readGrantFile 读条子文件并解析出权威签发身份(文件属主)。
-// 用 Lstat + O_NOFOLLOW:条子目录对签发者组可写,一条符号链接就能把"属主"换成
-// 链接目标的属主,签发者名单因此被绕过。
+// readGrantFile reads a grant file and resolves the authoritative issuing identity (the file owner).
+// Use Lstat + O_NOFOLLOW: the grant directory is group-writable by issuers, so one symlink could
+// swap the "owner" to the link target's owner and bypass the issuer allowlist.
 func readGrantFile(path string) (ownerUID uint32, ownerName string, data []byte, err error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -200,8 +205,8 @@ func readGrantFile(path string) (ownerUID uint32, ownerName string, data []byte,
 		return 0, "", nil, err
 	}
 	defer f.Close()
-	// 打开之后再取一次属主:Lstat 与 Open 之间文件可能被换掉,而属主才是
-	// 签发者判定的依据。两处属主不一致就是"换过",按无效处理。
+	// Re-stat after opening: the file could be swapped between Lstat and Open, and the owner is
+	// what issuer validation relies on. A mismatch means "swapped", so treat it as invalid.
 	opened, err := f.Stat()
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("读取条子文件 %s 的属主失败: %v", path, err)
@@ -220,8 +225,8 @@ func readGrantFile(path string) (ownerUID uint32, ownerName string, data []byte,
 	return stat.Uid, lookupUserName(stat.Uid), data, nil
 }
 
-// lookupUserName 把 uid 翻成账号名(签发者名单按名字配置)。翻不出来返回空串:
-// Authorize 会把空名字当成"不在名单内",即 fail-closed。
+// lookupUserName resolves a uid to an account name (the issuer allowlist is configured by name).
+// On failure return "": Authorize treats an empty name as not in the allowlist, i.e. fail-closed.
 func lookupUserName(uid uint32) string {
 	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
 	if err != nil || u == nil {
@@ -230,12 +235,14 @@ func lookupUserName(uid uint32) string {
 	return u.Username
 }
 
-// usageLedger 是条子用量的进程内视图:首次消费时把 append-only 记账折叠成计数,
-// 之后以内存计数判定。"判定 + 记账"在同一把锁内完成 —— 只靠 RecordUse 的 flock
-// 挡不住两个请求同时读到旧计数。
+// usageLedger is the in-process view of grant usage: on first consumption it folds the
+// append-only log into counts, then decides from memory counts. "Decide + account" happens
+// under the same lock — RecordUse's flock alone cannot stop two requests from reading the
+// same old count.
 //
-// 账本归**记账的人**(执行者)所有,不是归签发者:全节点共用一个文件时,第一个
-// 创建者拥有它,第二个用户打不开 ⇒ 记账失败 ⇒ 他的第二档永远不可用。
+// The ledger belongs to **the recorder** (the executor), not the issuer: with one shared
+// file per node, the first creator owns it and the second user cannot open it ⇒ accounting
+// fails ⇒ their tier 2 is permanently unusable.
 type usageLedger struct {
 	mu     sync.Mutex
 	loaded bool
@@ -243,15 +250,16 @@ type usageLedger struct {
 	counts map[string]int
 }
 
-// grantUsage 是进程级账本。测试通过 newUsageLedger() 换一个空账本隔离用例。
+// grantUsage is the process-level ledger. Tests swap in an empty ledger via newUsageLedger() for isolation.
 var grantUsage = newUsageLedger()
 
 func newUsageLedger() *usageLedger {
 	return &usageLedger{counts: map[string]int{}}
 }
 
-// consume 在锁内完成"折叠 → 判定 → 记账 → 计数自增"。记账失败会让本次拒绝,
-// 且内存计数不前进(下次仍会尝试记账,不会被一次失败永久消费掉)。
+// consume performs "fold → decide → account → increment" under the lock. Accounting failure
+// rejects this call and leaves the in-memory count unchanged (the next call still retries
+// accounting; one failure does not permanently consume a use).
 func (l *usageLedger) consume(grantID string, maxUses int, now time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -269,18 +277,20 @@ func (l *usageLedger) consume(grantID string, maxUses int, now time.Time) error 
 	return nil
 }
 
-// load 把 append-only 记账折叠进内存:服务器启动时调用一次,之后以内存计数判定。
-// 折叠失败不拒启(写通道还能处理第一档与第三档),但会让第二档 fail-closed:
-// 计数不可信时宁可拒绝,也不能把"不知道用了几次"当成"一次都没用"。
+// load folds the append-only log into memory: called once at server startup, then decisions use
+// memory counts. A fold failure does not refuse startup (tiers 1 and 3 still work on the write
+// path), but makes tier 2 fail-closed: when counts are untrustworthy, better to reject than
+// treat "unknown uses" as "zero uses".
 func (l *usageLedger) load() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.loadLocked()
 }
 
-// snapshot 给出当前执行者账本的计数副本(只读工具用)。
-// 与判定共用同一份折叠结果:清单里展示的 used/remaining 必须与消费时真正
-// 用来判上限的计数一致,另读一份文件就会给出两套数字。
+// snapshot returns a copy of the current executor's ledger counts (for read-only tools).
+// It shares the same folded result as decisions: used/remaining shown in listings must match
+// the counts actually used to check limits during consumption; reading another file would
+// produce two sets of numbers.
 func (l *usageLedger) snapshot() (map[string]int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -294,19 +304,20 @@ func (l *usageLedger) snapshot() (map[string]int, error) {
 	return counts, nil
 }
 
-// loadLocked 是折叠本体(调用方持锁):成功才置 loaded,失败留下次重试。
+// loadLocked is the fold itself (caller holds the lock): set loaded only on success, leaving failures for retry.
 func (l *usageLedger) loadLocked() error {
 	if l.loaded {
 		return nil
 	}
-	// 账本按执行者分文件:读的必须是"记账的人"那一本,否则展示的用量与
-	// 判定用的计数会是两个人的账。
+	// Ledgers are per-executor files: read the one belonging to "the recorder", otherwise
+	// displayed usage and decision counts would belong to two different people.
 	path, err := grant.UsageLogPathFor(executorUID)
 	if err != nil {
 		return fmt.Errorf("解析用量日志路径失败: %w", err)
 	}
-	// 用量账本落在用户 HOME 之下 ⇒ fail-closed。那条文件的属主就是跑 MCP 的
-	// 用户,自己截断再重连就能把 max_uses 归零(跨重启可重置)。
+	// A usage ledger under the user's HOME ⇒ fail-closed. That file is owned by the user
+	// running the MCP server, who can truncate it and reconnect to reset max_uses to zero
+	// (resettable across restarts).
 	if err := rejectUsageUnderHome(path); err != nil {
 		return err
 	}
@@ -320,17 +331,18 @@ func (l *usageLedger) loadLocked() error {
 	return nil
 }
 
-// rejectUsageUnderHome 判定用量账本是否落在用户 HOME 之下。
-// HOME 下的文件属主就是调用用户,写了就能改 —— 计数被人改过,max_uses 就不是
-// 上限而是建议。
+// rejectUsageUnderHome decides whether the usage ledger lies under the user's HOME.
+// A file under HOME is owned by the invoking user and writable — counts can be edited, so
+// max_uses becomes advice rather than a cap.
 //
-// 残留语义:即便账本落在系统路径上,能写它的用户仍可以少记。所以 **max_uses
-// 是速率限制,不是安全边界**;真正的边界是作用域 + TTL + 签发者上限。
+// Residual semantics: even on a system path, a user who can write the ledger can under-record.
+// So **max_uses is a rate limit, not a security boundary**; the real boundaries are
+// scope + TTL + issuer limits.
 func rejectUsageUnderHome(path string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		// 解析不出 HOME 就无法判定归属:宁可当成"可能在 HOME 下"而拒绝,
-		// 也不放行一条自己可能截断的账本。
+		// Cannot resolve HOME means ownership cannot be decided: treat it as "possibly under
+		// HOME" and reject, rather than let through a ledger that could be truncated.
 		return fmt.Errorf("用量账本路径 %s 无法判定是否落在用户 HOME 下(拒绝执行): %v", path, err)
 	}
 	if home == "" {
@@ -342,8 +354,8 @@ func rejectUsageUnderHome(path string) error {
 	return nil
 }
 
-// pathUnderDir 判定 path 是否落在 dir 之下(含 dir 本身)。
-// 用相对路径而不是字符串前缀:/home/user2 不是 /home/user 的子目录。
+// pathUnderDir decides whether path lies under dir (including dir itself).
+// Use a relative path rather than a string prefix: /home/user2 is not a subdirectory of /home/user.
 func pathUnderDir(path, dir string) bool {
 	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
 	if err != nil {

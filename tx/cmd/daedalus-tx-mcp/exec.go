@@ -1,7 +1,8 @@
-// exec.go —— core 的 daedalus-tx CLI 直 argv 封装。
+// exec.go — direct-argv wrapper around core's daedalus-tx CLI.
 //
-// 绝不经过 sh -c:参数按切片直发,单元名在源头已过字符集门,不存在 shell 解释面。
-// txBinary 是包级变量:生产用安装路径,测试替换成假 CLI。
+// Never goes through sh -c: arguments are passed as a slice, unit names already passed a
+// character-set gate at the source, so there is no shell-interpretation surface.
+// txBinary is a package variable: production uses the install path, tests swap in a fake CLI.
 package main
 
 import (
@@ -16,16 +17,16 @@ import (
 	"time"
 )
 
-// txBinary 是 core CLI 的安装路径。用绝对路径而非 PATH 查找:宿主环境变量不可信,
-// PATH 被改就能把"受控变更"指到任意二进制。
+// txBinary is the installed path of the core CLI. Absolute path instead of PATH lookup:
+// host env vars are untrusted, and changing PATH could point "controlled change" at any binary.
 var txBinary = "/usr/local/bin/daedalus-tx"
 
-// txTimeout 是单次 CLI 调用的上限:观测卡住时不能让 MCP 会话跟着挂死。
+// txTimeout caps a single CLI call: a stuck observation must not hang the MCP session.
 const txTimeout = 15 * time.Second
 
-// runTx 直发一次 CLI 调用。rc 是 CLI 的业务退出码;err 只表示进程级故障
-// (起不来 / 超时 / 被信号杀),两者分开,调用方才能区分"CLI 说查不到"与
-// "CLI 根本跑不起来"。
+// runTx issues one CLI call directly. rc is the CLI's business exit code; err only means a
+// process-level fault (cannot start / timeout / killed by signal). Keeping them separate lets
+// the caller distinguish "CLI says not found" from "CLI cannot run at all".
 func runTx(args ...string) (stdout, stderr string, rc int, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), txTimeout)
 	defer cancel()
@@ -49,23 +50,24 @@ func runTx(args ...string) (stdout, stderr string, rc int, err error) {
 	return outBuf.String(), errBuf.String(), -1, runErr
 }
 
-// txIDPattern 与 core CLI 的形状门逐字一致:16 位小写十六进制。CLI 的 stdout 也按
-// 此校验 —— 一个不合格的 tx-id 拼进下一步 argv 就是在猜事务。
+// txIDPattern matches the core CLI shape gate verbatim: 16 lowercase hex digits. CLI stdout
+// is validated against it too — splicing a malformed tx-id into the next argv would guess a transaction.
 var txIDPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
-// setStep 是步骤 args:两键锁定 schema(service/task/container 三者同形)。
-// 用结构体而非 map,键序稳定(propose 的 argv 逐字可复现),且不会顺手多写一个键
-// 被适配器拒绝。
+// setStep is the step args: a two-key locked schema (service/task/container share the shape).
+// A struct rather than a map keeps key order stable (propose's argv is byte-reproducible) and
+// prevents accidentally writing an extra key the adapter would reject.
 type setStep struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 }
 
-// runSetTransaction 走完 core CLI 的三步事务:begin → propose → apply。
-// adapter 由 kind 描述表给出;返回 tx-id 供审计串接。任何一步失败都返回错误:
-// 部分成功的事务不能当成功报告,调用方读 tx-status 去查实际状态。
-// 返回 (txID, err):txID 只要 begin 成功了就非空 —— propose/apply 失败时它也必须
-// 交还调用方,否则磁盘上会留下一个审计里指不到的孤儿事务。
+// runSetTransaction runs the core CLI's three-step transaction: begin → propose → apply.
+// The adapter comes from the kind descriptor table; returns the tx-id for audit linkage. Any
+// step failure returns an error: a partially successful transaction must not be reported as
+// success; callers read tx-status to check the actual state. Returns (txID, err): txID is
+// non-empty once begin succeeded — even when propose/apply fails it must be returned to the
+// caller, otherwise an orphan transaction on disk has no id reachable from the audit.
 func runSetTransaction(adapter, name, desiredState string) (string, error) {
 	stdout, stderrText, rc, err := runTx("begin")
 	if err != nil {
@@ -106,8 +108,9 @@ func runSetTransaction(adapter, name, desiredState string) (string, error) {
 	return begin.TxID, nil
 }
 
-// cliFailure 把 CLI 的 {"error":...} 转成 Go 错误。只取 error 字段,不回灌整份
-// stdout/stderr:事务日志全文可能很长,而且会顺着工具错误进入客户端日志。
+// cliFailure turns the CLI's {"error":...} into a Go error. Only the error field is taken;
+// whole stdout/stderr is not echoed back: a transaction log can be long and would flow into
+// client logs via tool errors.
 func cliFailure(sub string, rc int, stdout, stderrText string) error {
 	var doc struct {
 		Error string `json:"error"`

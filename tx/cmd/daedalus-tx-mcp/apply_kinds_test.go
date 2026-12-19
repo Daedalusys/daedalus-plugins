@@ -1,10 +1,11 @@
 package main
 
-// apply_kinds_test.go —— task/container 两种 kind 的 apply 面。
+// apply_kinds_test.go — the apply surface for the task/container kinds.
 //
-// 两条不变量:一是观测按 kind 取,取不到 ⇒ 属性未知 ⇒ 恒第三档(没有可降档的
-// 属性),二是一次申请走 service-observe 都不行(拿 service 的观测当 task 的
-// 属性会误降档)。
+// Two invariants: observation is selected per kind, and missing observation ⇒ unknown
+// attributes ⇒ always tier 3 (no attribute is available for downgrading); and a request must
+// never go through service-observe (using service observation as task attributes would
+// wrongly downgrade).
 
 import (
 	"strings"
@@ -13,8 +14,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// task 的 apply:观测取不到 ⇒ 属性未知 ⇒ 恒 human_approval_required,带 pending_id
-// 与 argv。(假 CLI 没实现 task-observe,等价于「查不到」。)
+// task apply: observation unavailable ⇒ attributes unknown ⇒ always human_approval_required,
+// with pending_id and argv. (The fake CLI has no task-observe, equivalent to "not found".)
 func TestTxApplyTaskRequiresHumanApproval(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	_, rej := txApply(defaultConfig(), applyIn{Kind: kindTask, Name: "backup.timer", DesiredState: "enabled"})
@@ -34,11 +35,11 @@ func TestTxApplyTaskRequiresHumanApproval(t *testing.T) {
 	if !equalStrings(rej.Argv, want) {
 		t.Fatalf("argv = %v, 期望 %v", rej.Argv, want)
 	}
-	// 出了待办但没执行:begin/propose/apply 一次都不该发生。
+	// Pending emitted but not executed: begin/propose/apply must not happen once.
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// container 的 apply:同样是观测取不到 ⇒ 恒第三档,argv 形如 podman start <name>。
+// container apply: likewise observation unavailable ⇒ always tier 3, argv shaped like podman start <name>.
 func TestTxApplyContainerRequiresHumanApproval(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	_, rej := txApply(defaultConfig(), applyIn{Kind: kindContainer, Name: "web", DesiredState: "started"})
@@ -58,9 +59,10 @@ func TestTxApplyContainerRequiresHumanApproval(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 非 service 的 kind 绝不调用 service-observe:观测命令只认 .service 单元,
-// 拿它的结果当 task/容器属性会把"查不到"读成"已知",从而错误降档。
-// 正面也钉住:每个 kind 必须调自己的观测命令,不能退回"恒空观测"。
+// Non-service kinds never call service-observe: the observation command only understands
+// .service units, and taking its result as task/container attributes would read "not found"
+// as "known", wrongly downgrading. Positive side pinned too: each kind must call its own
+// observation command and must not fall back to "always-empty observation".
 func TestTxApplyNeverObservesNonServiceKinds(t *testing.T) {
 	for _, tc := range []struct {
 		kind        string

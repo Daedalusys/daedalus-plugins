@@ -1,10 +1,12 @@
 package main
 
-// apply_executor_test.go —— 消费侧认执行者:条子绑定、账本按人、待办带人。
+// apply_executor_test.go — the consuming side recognizes the executor: grant binding,
+// per-user ledger, and per-user pending.
 //
-// 条子文件属主 = 签发者,但"谁能用"是另一个问题:同一台机器上多个用户的助手
-// 共享条子目录,不认执行者的话,root 给 A 签的条子 B 也能花。这里把执行者身份
-// 钉进三处:条子绑定(BindExecutor)、用量账本文件名、待办 id 派生。
+// The grant file owner is the issuer, but "who may use it" is another question: multiple
+// users' assistants on one machine share the grant directory, and without recognizing the
+// executor, a grant root issued to A could be spent by B. The executor identity is pinned in
+// three places here: grant binding (BindExecutor), usage ledger filename, and pending id derivation.
 
 import (
 	"os"
@@ -17,8 +19,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pending"
 )
 
-// swapExecutor 临时把执行者 uid 换成另一个身份;用例结束恢复。
-// 非 root 测试进程造不出"别人的文件",所以越权场景只能靠换执行者来复现。
+// swapExecutor temporarily swaps the executor uid to another identity; restored at test end.
+// A non-root test process cannot create "someone else's file", so privilege cases can only be
+// reproduced by swapping the executor.
 func swapExecutor(t *testing.T, uid uint32) {
 	t.Helper()
 	old := executorUID
@@ -26,8 +29,9 @@ func swapExecutor(t *testing.T, uid uint32) {
 	t.Cleanup(func() { executorUID = old })
 }
 
-// 条子属主是测试用户,执行者换成另一个 uid ⇒ 拒绝且码是 grant_for_other_user。
-// 这就是真机上"B 的助手拿 A 的条子"的单元级复现。
+// Grant owner is the test user, while the executor is swapped to another uid ⇒ rejected with
+// code grant_for_other_user. This is the unit-level reproduction of "B's assistant using A's
+// grant" on a real machine.
 func TestConsumeGrantRejectsOtherExecutor(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261121-eeee0001", "systemd:user:restart:demo.service", 2, 30*time.Minute)
@@ -44,7 +48,7 @@ func TestConsumeGrantRejectsOtherExecutor(t *testing.T) {
 	}
 }
 
-// 同一张条子,执行者 = 属主 ⇒ 通过:自己的条子自己用,不能被绑定判定误伤。
+// Same grant, executor = owner ⇒ passes: your own grant works for you and is not mis-rejected by the binding check.
 func TestConsumeGrantAllowsOwnerExecutor(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261121-eeee0002", "systemd:user:restart:demo.service", 2, 30*time.Minute)
@@ -59,8 +63,9 @@ func TestConsumeGrantAllowsOwnerExecutor(t *testing.T) {
 	}
 }
 
-// 账本文件名带执行者 uid:记账必须写进 usage-<执行者>.jsonl,而不是任何别的文件。
-// 全节点共用一个账本时,第一个创建者拥有它,第二个用户永远打不开 —— 账本必须按人分。
+// The ledger filename carries the executor uid: accounting must write usage-<executor>.jsonl,
+// not any other file. With one shared ledger on a node, the first creator owns it and the
+// second user can never open it — so ledgers must be per-user.
 func TestUsageLedgerNamedByExecutor(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	oldUID := executorUID
@@ -79,14 +84,14 @@ func TestUsageLedgerNamedByExecutor(t *testing.T) {
 	if len(data) == 0 {
 		t.Fatalf("%s 为空", want)
 	}
-	// 原身份的账本不得被写:文件名必须真的跟着执行者走。
+	// The original identity's ledger must not be written: the filename must really follow the executor.
 	if _, err := os.Stat(filepath.Join(f.txDir, grant.UsageFileNameFor(oldUID))); !os.IsNotExist(err) {
 		t.Fatalf("记账写进了别人的账本(stat err=%v)", err)
 	}
 }
 
-// 同一意图 + 两个不同执行者 ⇒ 两个不同待办 id:否则 root 批一份,两个人的
-// 助手都能拿去用。
+// Same intent + two different executors ⇒ two different pending ids: otherwise root approves
+// one, and both users' assistants can use it.
 func TestPendingIDDiffersPerExecutor(t *testing.T) {
 	a := pending.DeriveID("service", "demo.service", "restarted", "systemd:user:restart:demo.service", 1000)
 	b := pending.DeriveID("service", "demo.service", "restarted", "systemd:user:restart:demo.service", 1001)
@@ -95,8 +100,8 @@ func TestPendingIDDiffersPerExecutor(t *testing.T) {
 	}
 }
 
-// 同一意图 + 同一执行者 ⇒ 稳定复现同一个 id:确定性丢了,AI 第二次调用就找不到
-// 人批准过的那一条。
+// Same intent + same executor ⇒ the same id is reproduced deterministically: losing
+// determinism means the AI's second call cannot find the record a human approved.
 func TestPendingIDStablePerExecutor(t *testing.T) {
 	args := []string{"service", "demo.service", "restarted", "systemd:user:restart:demo.service"}
 	first := pending.DeriveID(args[0], args[1], args[2], args[3], 1000)

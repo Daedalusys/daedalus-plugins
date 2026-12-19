@@ -1,11 +1,12 @@
 package main
 
-// observe_kinds_test.go —— tx MCP 侧按 kind 取只读观测。
+// observe_kinds_test.go — tx MCP side selects read-only observation per kind.
 //
-// 三条不变量:一是每个 kind 调自己的观测命令(service → service-observe,
-// task → task-observe,container → container-observe),绝不拿别的 kind 的观测顶替;
-// 二是查不到、字段不全、输出坏掉、CLI 非零退出,一律 known=false —— 半份观测
-// 比没有观测更危险;三是表外 kind 一律 known=false,观测面不得乐观假设。
+// Three invariants: each kind calls its own observation command (service → service-observe,
+// task → task-observe, container → container-observe), never substituting another kind's; not
+// found, missing fields, malformed output, or non-zero CLI exit all yield known=false — a
+// partial observation is more dangerous than none; kinds outside the table always yield
+// known=false, and the observation surface must not assume optimistically.
 
 import (
 	"context"
@@ -18,9 +19,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// observeKindsFakeCLI 是观测面专用的假 daedalus-tx:按子命令回放注入的文档,
-// 并把 argv 记进流水(用例据此断言"到底调了哪个观测命令")。
-// FAKE_OBSERVE_RC 非空时按该码退出,用来模拟 CLI 失败。
+// observeKindsFakeCLI is the fake daedalus-tx for the observation surface: replays the
+// injected document per subcommand and logs argv to the call log (tests assert "which
+// observation command was actually called"). Non-empty FAKE_OBSERVE_RC exits with that code,
+// simulating CLI failure.
 const observeKindsFakeCLI = `printf '%s\n' "$*" >> "$TX_CALL_LOG"
 case "$1" in
   service-observe)
@@ -39,13 +41,13 @@ case "$1" in
 esac
 if [ -n "$FAKE_OBSERVE_RC" ]; then exit "$FAKE_OBSERVE_RC"; fi`
 
-// observeKindsFixture 是观测面用例的隔离落点:只用到调用流水。
+// observeKindsFixture is the isolation location for observation-surface tests: only the call log is used.
 type observeKindsFixture struct {
 	calls string
 }
 
-// newObserveKindsFixture 铺好隔离环境并装上观测面假 CLI。三种观测文档默认都是
-// "查得到":需要"查不到"的用例自己覆盖环境变量。
+// newObserveKindsFixture sets up the isolated env and installs the fake CLI. All three
+// observation documents default to "found": tests needing "not found" override the env vars.
 func newObserveKindsFixture(t *testing.T) observeKindsFixture {
 	t.Helper()
 	isolateRuntime(t)
@@ -59,7 +61,7 @@ func newObserveKindsFixture(t *testing.T) observeKindsFixture {
 	return f
 }
 
-// task 的观测走 task-observe:timer 没有 running 维度 ⇒ running 恒 false。
+// task observation goes through task-observe: a timer has no running dimension ⇒ running is always false.
 func TestObserveForKind_TaskCallsTaskObserve(t *testing.T) {
 	f := newObserveKindsFixture(t)
 	want := observation{enabled: true, running: false, known: true}
@@ -75,8 +77,8 @@ func TestObserveForKind_TaskCallsTaskObserve(t *testing.T) {
 	}
 }
 
-// container 的观测走 container-observe:已就位(= exists)对应 Attributes.Enabled,
-// state_running 对应 Attributes.Running。
+// container observation goes through container-observe: "present" (= exists) maps to
+// Attributes.Enabled, state_running maps to Attributes.Running.
 func TestObserveForKind_ContainerCallsContainerObserve(t *testing.T) {
 	f := newObserveKindsFixture(t)
 	want := observation{enabled: true, running: true, known: true}
@@ -92,7 +94,7 @@ func TestObserveForKind_ContainerCallsContainerObserve(t *testing.T) {
 	}
 }
 
-// 表外 kind(package/policy 之类)没有观测命令:恒 known=false,且一次都不该调 CLI。
+// Kinds outside the table (package/policy etc.) have no observation command: always known=false, and the CLI must not be called once.
 func TestObserveForKind_UnknownKindIsNotKnown(t *testing.T) {
 	f := newObserveKindsFixture(t)
 	if got := observeForKind("package", "nginx"); got != (observation{}) {
@@ -103,7 +105,7 @@ func TestObserveForKind_UnknownKindIsNotKnown(t *testing.T) {
 	}
 }
 
-// 半份观测不得当完整观测用:缺键、known=false、坏 JSON、CLI 非零退出,一律 known=false。
+// A partial observation must not pass as complete: missing keys, known=false, bad JSON, or non-zero CLI exit all yield known=false.
 func TestObserveForKind_HalfOutputIsNotKnown(t *testing.T) {
 	cases := []struct {
 		name string
@@ -138,8 +140,9 @@ func TestObserveForKind_HalfOutputIsNotKnown(t *testing.T) {
 	}
 }
 
-// tx_preview 对 task 只调 task-observe:调 service-observe 就是拿错的观测顶替。
-// 观测查得到 ⇒ known=true ⇒ 不再命中属性未知闸门(档位由 autonomy 配置决定)。
+// tx_preview calls only task-observe for task: calling service-observe would substitute the
+// wrong observation. Observation found ⇒ known=true ⇒ the unknown-attribute gate is no longer
+// hit (tier comes from autonomy config).
 func TestPreview_TaskKindCallsTaskObserve(t *testing.T) {
 	f := newObserveKindsFixture(t)
 	view := callPreview(t, map[string]any{
@@ -162,7 +165,7 @@ func TestPreview_TaskKindCallsTaskObserve(t *testing.T) {
 	}
 }
 
-// tx_preview 对 container 只调 container-observe。
+// tx_preview calls only container-observe for container.
 func TestPreview_ContainerKindCallsContainerObserve(t *testing.T) {
 	f := newObserveKindsFixture(t)
 	view := callPreview(t, map[string]any{
@@ -185,7 +188,7 @@ func TestPreview_ContainerKindCallsContainerObserve(t *testing.T) {
 	}
 }
 
-// 回滚面同样按 kind 取观测:task 的回滚判定调 task-observe,不是 service-observe。
+// The rollback surface selects observation per kind too: task rollback classification calls task-observe, not service-observe.
 func TestRollbackTaskCallsTaskObserve(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -205,7 +208,7 @@ func TestRollbackTaskCallsTaskObserve(t *testing.T) {
 	}
 }
 
-// callPreview 经真实 MCP 会话调一次 tx_preview 并解出判定视图。
+// callPreview invokes tx_preview once through a real MCP session and decodes the classification view.
 func callPreview(t *testing.T, args map[string]any) previewView {
 	t.Helper()
 	session, closeSession := connectTestSession(t, defaultConfig())

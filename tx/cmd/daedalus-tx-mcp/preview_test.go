@@ -1,7 +1,7 @@
 package main
 
-// preview_test.go —— tx_preview 的判定面:三档、argv、属性快照与危险名单合流。
-// 夹具一律经环境变量注入档位表/策略路径,不碰本机真实 /etc 与 /opt。
+// preview_test.go — classification surface of tx_preview: three tiers, argv, attribute snapshot, and high-risk list merge.
+// Fixtures inject tier-table/policy paths through env vars, never touching the host's real /etc and /opt.
 
 import (
 	"bytes"
@@ -14,8 +14,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// testPolicyTOML 能满足 policy.Load 的全部必需字段,只把危险名单固定成 sshd;
-// 其余值取保守占位(真实值与本插件的判定无关)。
+// testPolicyTOML satisfies all required fields of policy.Load, pinning the high-risk list to sshd;
+// the rest use conservative placeholders (real values are irrelevant to this plugin's classification).
 const testPolicyTOML = `[shell]
 allowed_commands = ["systemctl"]
 binary_dirs = ["/usr/bin"]
@@ -55,8 +55,8 @@ transient_retry_max = 1
 heartbeat_timeout_seconds = 1
 `
 
-// isolateRuntime 把两个配置注入口都指到临时目录:档位表缺失 ⇒ 出厂默认,
-// 策略写一份最小可用夹具 ⇒ loadRuntime 正常返回(缺策略即拒启由专门用例覆盖)。
+// isolateRuntime points both config injection points at a temp dir: missing tier table ⇒ factory default,
+// a minimal usable policy fixture is written ⇒ loadRuntime returns normally (missing policy refusing startup is covered by dedicated tests).
 func isolateRuntime(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -118,8 +118,8 @@ func TestBuildPreviewConfirmCarriesRequiredScope(t *testing.T) {
 	}
 }
 
-// 域闸门:system 域无条件第三档。域必须由调用方显式赋值 —— 这条用例同时钉住
-// "没漏填 Domain"(漏填会走 fallback 而不是 domain,两者都 human 但原因不同)。
+// Domain gate: the system domain is always tier 3. The domain must be assigned explicitly by the caller — this test also pins
+// "Domain not left unfilled" (an unfilled domain falls to fallback instead of domain; both are human but differ in reason).
 func TestBuildPreviewClassifiesSystemDomainAsHuman(t *testing.T) {
 	cfg := defaultConfig()
 	v, serr := buildPreview(kindService, "started", "nginx.service", domainSystem, cfg,
@@ -130,13 +130,13 @@ func TestBuildPreviewClassifiesSystemDomainAsHuman(t *testing.T) {
 	if v.Tier != string(autonomy.TierHuman) || v.Reason != autonomy.ReasonDomain {
 		t.Fatalf("期望 human/domain, 收到 %s/%s", v.Tier, v.Reason)
 	}
-	// system 域只出现在第三档提案里给人看:去掉 --user 才是可直接执行的形态。
+	// The system domain appears only in tier-3 proposals for humans: dropping --user yields the directly executable form.
 	if want := []string{"systemctl", "start", "nginx.service"}; !reflect.DeepEqual(v.Argv, want) {
 		t.Fatalf("argv = %v, 期望 %v", v.Argv, want)
 	}
 }
 
-// 属性查不到一律第三档,用户规则也不例外(降档条件不成立)。
+// Unknown attributes are always tier 3, user rules included (downgrade criteria do not hold).
 func TestBuildPreviewUnknownObservationIsHuman(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Rules = []autonomy.Rule{{Scope: "systemd:user:start:*", Tier: autonomy.TierAuto}}
@@ -186,8 +186,8 @@ func TestPreparePreviewValidation(t *testing.T) {
 	}
 }
 
-// policy.toml 的 [fleet].high_risk_services 必须并入 deny_names:同一台机器上
-// sshd 是"触即高危",而普通用户单元仍然可以走预设(auto/confirm)。
+// policy.toml's [fleet].high_risk_services must merge into deny_names: on the same machine
+// sshd is "high-risk on touch", while ordinary user units still follow presets (auto/confirm).
 func TestHighRiskServiceFromPolicyBecomesDenyName(t *testing.T) {
 	isolateRuntime(t)
 	policyPath := filepath.Join(t.TempDir(), "policy.toml")
@@ -222,7 +222,7 @@ func TestHighRiskServiceFromPolicyBecomesDenyName(t *testing.T) {
 		t.Fatal("attributes.high_risk 应如实为 true")
 	}
 
-	// 同一份配置下,非高危单元不因合并而失活。
+	// Under the same config, non-high-risk units are not deactivated by the merge.
 	v, serr = buildPreview(kindService, "started", "demo.service", domainUser, cfg,
 		observation{enabled: true, running: false, known: true})
 	if serr != nil {
@@ -233,7 +233,7 @@ func TestHighRiskServiceFromPolicyBecomesDenyName(t *testing.T) {
 	}
 }
 
-// 档位表读不到 ⇒ 出厂默认(不是错误);读坏 ⇒ 错误(由调用方退 2)。
+// Missing tier table ⇒ factory default (not an error); corrupt tier table ⇒ error (caller exits 2).
 func TestLoadRuntimeAutonomyFallbackAndFailure(t *testing.T) {
 	isolateRuntime(t)
 	cfg, err := loadRuntime(&bytes.Buffer{})
@@ -254,7 +254,7 @@ func TestLoadRuntimeAutonomyFallbackAndFailure(t *testing.T) {
 	}
 }
 
-// 危险名单是必需输入:policy.toml 缺失 ⇒ 拒绝启动(退出码 2),不是"只告警继续"。
+// The high-risk list is a required input: missing policy.toml ⇒ refuse startup (exit code 2), not "warn and continue".
 func TestPluginRefusesToStartOnMissingPolicy(t *testing.T) {
 	dir := t.TempDir()
 	var stderr bytes.Buffer
@@ -270,7 +270,7 @@ func TestPluginRefusesToStartOnMissingPolicy(t *testing.T) {
 	}
 }
 
-// 策略文件损坏(未知键)与缺失同归 fail-closed:严格加载失败 ⇒ 退出码 2。
+// A corrupt policy file (unknown key) and a missing one both fail closed: strict load failure ⇒ exit code 2.
 func TestPluginRefusesToStartOnBrokenPolicy(t *testing.T) {
 	dir := t.TempDir()
 	broken := filepath.Join(dir, "policy.toml")
@@ -290,8 +290,8 @@ func TestPluginRefusesToStartOnBrokenPolicy(t *testing.T) {
 	}
 }
 
-// 启动期拒启是进程行为:用子进程跑 main(),断言退出码 2。这里给出可用的策略,
-// 让失败只能归因于档位表 —— 否则策略缺失会先一步把进程拦下,用例就测不到本意。
+// Refusing startup at boot is process behavior: run main() in a subprocess and assert exit code 2. A usable policy is provided here,
+// so failure can only come from the tier table — otherwise a missing policy would stop the process first and the test would miss its point.
 func TestPluginRefusesToStartOnBadAutonomyFile(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "agent-autonomy.toml")
@@ -315,8 +315,8 @@ func TestPluginRefusesToStartOnBadAutonomyFile(t *testing.T) {
 	}
 }
 
-// observeUnit 只接受"rc=0 + known=true + enabled/running 齐全"的观测,其余一律
-// 折成查不到(半份观测比没有观测更危险)。
+// observeUnit accepts only observations with "rc=0 + known=true + enabled/running present"; everything else
+// folds to not-found (a partial observation is more dangerous than none).
 func TestObserveUnitFailsClosedOnIncompleteObservation(t *testing.T) {
 	cases := []struct {
 		name string
@@ -359,7 +359,7 @@ func TestObserveUnitFailsClosedOnIncompleteObservation(t *testing.T) {
 	}
 }
 
-// 进程级故障(二进制不存在)同样是查不到,不是工具错误。
+// Process-level failure (binary missing) is also not-found, not a tool error.
 func TestObserveUnitFailsClosedWhenBinaryMissing(t *testing.T) {
 	old := txBinary
 	txBinary = filepath.Join(t.TempDir(), "daedalus-tx")
@@ -385,8 +385,8 @@ func TestRunTxPassesArgvVerbatim(t *testing.T) {
 	}
 }
 
-// installFakeTxScript 把 txBinary 换成一段 shell 脚本:生产代码绝不经过 shell,
-// 但测试夹具用 shell 最省事。
+// installFakeTxScript swaps txBinary for a shell script: production code never goes through a shell,
+// but a shell is simplest for test fixtures.
 func installFakeTxScript(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "daedalus-tx")
@@ -399,8 +399,8 @@ func installFakeTxScript(t *testing.T, body string) string {
 	return path
 }
 
-// Task/container 两种 kind 走同一张描述表:入参校验按 kind 选名称门与动词表,
-// 表外状态(task.absent / container.present)结构化拒绝。
+// Task/container kinds share the same descriptor table: input validation selects the name gate and verb table per kind,
+// and out-of-table states (task.absent / container.present) are structurally rejected.
 func TestPreparePreviewAcceptsTaskAndContainer(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -436,7 +436,7 @@ func TestPreparePreviewAcceptsTaskAndContainer(t *testing.T) {
 	}
 }
 
-// 属性未知(Known=false)时命中属性未知闸门 ⇒ 恒第三档(human)。
+// Unknown attributes (Known=false) hit the unknown-attribute gate ⇒ always tier 3 (human).
 func TestBuildPreviewTaskIsHumanTier(t *testing.T) {
 	v, serr := buildPreview(kindTask, "enabled", "backup.timer", domainUser, defaultConfig(), observation{})
 	if serr != nil {
@@ -459,7 +459,7 @@ func TestBuildPreviewTaskIsHumanTier(t *testing.T) {
 	}
 }
 
-// container 作用域恒三段(不带域),否则 autonomy.ParseScope 会直接失败。
+// Container scope is always three segments (no domain); otherwise autonomy.ParseScope fails directly.
 func TestBuildPreviewContainerIsHumanTier(t *testing.T) {
 	v, serr := buildPreview(kindContainer, "started", "web", domainUser, defaultConfig(), observation{})
 	if serr != nil {
@@ -485,7 +485,7 @@ func TestBuildPreviewContainerIsHumanTier(t *testing.T) {
 	}
 }
 
-// 既有 service 行为回归断言:enabled + 未运行 ⇒ auto/preset, argv 与作用域不变。
+// Regression assertion for existing service behavior: enabled + not running ⇒ auto/preset, argv and scope unchanged.
 func TestBuildPreviewServiceUnchanged(t *testing.T) {
 	v, serr := buildPreview(kindService, "started", "demo.service", domainUser, defaultConfig(),
 		observation{enabled: true, running: false, known: true})

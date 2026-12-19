@@ -1,8 +1,10 @@
-// grants.go —— 只读面:tx_grants 列出「当前执行者手上能用的条子」。
+// grants.go — read-only surface: tx_grants lists "grants the current executor can use".
 //
-// 只列绑定到执行者的条子:把别人的条子列出来,等于把越权者的目录还给他。
-// 坏文件单独进 invalid[],一条坏文件不该挡住整张清单;过期的条子照列并标
-// expired —— 隐藏它们会让 agent 以为「根本没条子」,而真实处置是「该请人续签」。
+// Only grants bound to the executor are listed: listing someone else's grant would hand an
+// unauthorized caller their directory. Bad files go separately into invalid[]; one bad file
+// must not block the whole list. Expired grants are still listed and marked expired — hiding
+// them would make the agent think "there are no grants", when the real action is "ask a
+// human to reissue".
 package main
 
 import (
@@ -17,11 +19,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// toolGrants 与 manifest.tools 逐字一致,同时是审计链里的 tool 字段。
+// toolGrants matches manifest.tools verbatim and is the tool field in the audit chain.
 const toolGrants = "tx_grants"
 
-// grantBrief 是一张「当前执行者可用」条子的摘要。tx_grants 与拒绝体的
-// available_grants 共用它:两处各拼一份形状,迟早会漂移。
+// grantBrief is the summary of one grant usable by the current executor. tx_grants and a
+// rejection's available_grants share it: building the shape in two places would drift.
 type grantBrief struct {
 	ID        string   `json:"id"`
 	Scope     []string `json:"scope"`
@@ -32,13 +34,13 @@ type grantBrief struct {
 	Expired   bool     `json:"expired"`
 }
 
-// grantInvalidEntry 是「这条条子文件坏了」的证词:坏文件不挡清单,但不能被静默吞掉。
+// grantInvalidEntry is evidence that "this grant file is bad": a bad file does not block the list, but must not be silently swallowed.
 type grantInvalidEntry struct {
 	File  string `json:"file"`
 	Error string `json:"error"`
 }
 
-// executorView 让 agent 知道自己是以哪个身份在问:清单里的条目只对这一个身份成立。
+// executorView lets the agent know which identity is asking: the listed entries hold only for that identity.
 type executorView struct {
 	UID  uint32 `json:"uid"`
 	Name string `json:"name"`
@@ -50,9 +52,10 @@ type grantsView struct {
 	Invalid  []grantInvalidEntry `json:"invalid"`
 }
 
-// listUsableGrants 是 tx_grants 与拒绝体的唯一枚举源。usable 只含绑定到当前
-// 执行者的条子;invalid 收集解析失败与 id 不符的坏文件。目录读不了或账本不可读
-// 时返回 error:那时候给出的 used/remaining 不可信,不如不给。
+// listUsableGrants is the single enumeration source for tx_grants and rejections. usable
+// contains only grants bound to the current executor; invalid collects files that fail parsing
+// or have a mismatched id. If the dir or ledger is unreadable, return an error: used/remaining
+// would be untrustworthy, better not to report them.
 func listUsableGrants() (usable []grantBrief, invalid []grantInvalidEntry, err error) {
 	usable = []grantBrief{}
 	invalid = []grantInvalidEntry{}
@@ -60,15 +63,15 @@ func listUsableGrants() (usable []grantBrief, invalid []grantInvalidEntry, err e
 	dir := grantsDir()
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		// 全新机器还没签过条子:空清单,不是错误。
+		// A fresh machine has never issued a grant: empty list, not an error.
 		return usable, invalid, nil
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("读条子目录 %s 失败: %v", dir, err)
 	}
 
-	// 用量取执行者自己的账本,且与判定共用同一份折叠结果:另读一份文件
-	// 会让清单里的 remaining 与真正判上限的计数对不上。
+	// Usage comes from the executor's own ledger and shares the same folded result as decisions:
+	// reading another file would make remaining in the list disagree with the count actually used.
 	counts, err := grantUsage.snapshot()
 	if err != nil {
 		return nil, nil, err
@@ -83,7 +86,7 @@ func listUsableGrants() (usable []grantBrief, invalid []grantInvalidEntry, err e
 		id := strings.TrimSuffix(name, ".json")
 		ownerUID, ownerName, data, readErr := readGrantFile(filepath.Join(dir, name))
 		if errors.Is(readErr, os.ErrNotExist) {
-			// 枚举与读取之间被撤销(撤销 = 删文件):那不是坏文件。
+			// Revoked between enumeration and read (revocation = deleting the file): not a bad file.
 			continue
 		}
 		if readErr != nil {
@@ -102,7 +105,7 @@ func listUsableGrants() (usable []grantBrief, invalid []grantInvalidEntry, err e
 			})
 			continue
 		}
-		// 绑定不通过的一律不列 —— 连"它存在"都不告诉越权者。
+		// Anything failing binding is omitted — do not even tell an unauthorized caller it exists.
 		if bindErr := grant.BindExecutor(g, ownerUID, ownerName, executorUID, executorName); bindErr != nil {
 			continue
 		}
@@ -121,14 +124,14 @@ func listUsableGrants() (usable []grantBrief, invalid []grantInvalidEntry, err e
 			Expired:   g.Expired(now),
 		})
 	}
-	// 按 id 排序:目录枚举顺序不是契约,清单顺序漂移会让客户端的两份快照
-	// 看起来像"条子变了"。
+	// Sort by id: directory enumeration order is not a contract, and list-order drift would
+	// make two client snapshots look like "the grants changed".
 	sort.Slice(usable, func(i, j int) bool { return usable[i].ID < usable[j].ID })
 	sort.Slice(invalid, func(i, j int) bool { return invalid[i].File < invalid[j].File })
 	return usable, invalid, nil
 }
 
-// txGrants 是 tx_grants 的处理体:零写入(只读条子目录与自己的账本),只落一条审计。
+// txGrants is the handler for tx_grants: zero writes (reads only the grant dir and its own ledger), writes a single audit record.
 func txGrants() (grantsView, *structuredError) {
 	usable, invalid, err := listUsableGrants()
 	if err != nil {

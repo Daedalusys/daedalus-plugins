@@ -16,9 +16,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// applyFakeCLI 是假 daedalus-tx:观测结果由 FAKE_OBSERVE_JSON 注入,begin 返回固定
-// tx-id,propose/apply 回空文档。每次调用先把 argv 追加到 TX_CALL_LOG,用例据此断言
-// "哪些子命令真的被调用了"。
+// applyFakeCLI is a fake daedalus-tx: observation results come from FAKE_OBSERVE_JSON, begin returns a fixed
+// tx-id, propose/apply return empty documents. Each call first appends argv to TX_CALL_LOG; tests use it to assert
+// "which subcommands were actually called".
 const applyFakeCLI = `printf '%s\n' "$*" >> "$TX_CALL_LOG"
 case "$1" in
   service-observe)
@@ -36,14 +36,14 @@ case "$1" in
     ;;
 esac`
 
-// 观测快照:三种判定入口。auto 要求 start + enabled + !running + known。
+// Observation snapshots: three classification inputs. auto requires start + enabled + !running + known.
 const (
 	obsEnabledStopped = `{"unit":"demo.service","active_state":"inactive","unit_file_state":"enabled","enabled":true,"running":false,"known":true}`
 	obsEnabledRunning = `{"unit":"demo.service","active_state":"active","unit_file_state":"enabled","enabled":true,"running":true,"known":true}`
 	obsUnknown        = `{"unit":"demo.service","active_state":"unknown","unit_file_state":"unknown","enabled":false,"running":false,"known":false}`
 )
 
-// applyFixture 是每个用例独立的落点集合:所有路径都在临时目录里,互不干扰。
+// applyFixture is a per-test isolated set of locations: all paths are in a temp dir, non-interfering.
 type applyFixture struct {
 	calls     string
 	txDir     string
@@ -54,7 +54,7 @@ type applyFixture struct {
 	auditLog  string
 }
 
-// newApplyFixture 铺好隔离环境并装上假 CLI。observeJSON 决定档位判定看到的属性。
+// newApplyFixture sets up the isolated env and installs the fake CLI. observeJSON decides the attributes seen by classification.
 func newApplyFixture(t *testing.T, observeJSON string) applyFixture {
 	t.Helper()
 	isolateRuntime(t)
@@ -80,8 +80,8 @@ func newApplyFixture(t *testing.T, observeJSON string) applyFixture {
 	if err := os.MkdirAll(f.grantsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// 待办与消费标记的根目录在生产由 systemd-tmpfiles 以 1777 建好:夹具按同一
-	// 形状铺好,插件自己只建 <根>/<uid> 那层。
+	// The pending and consumed roots are created as 1777 by systemd-tmpfiles in production: the fixture lays them out
+	// with the same shape; the plugin itself creates only the <root>/<uid> layer.
 	for _, dir := range []string{f.pending, f.consumed} {
 		if err := os.MkdirAll(dir, 0o777); err != nil {
 			t.Fatal(err)
@@ -90,18 +90,18 @@ func newApplyFixture(t *testing.T, observeJSON string) applyFixture {
 			t.Fatal(err)
 		}
 	}
-	// 用量折叠是进程级状态:每个用例从空账本开始,否则前一个用例的消费会漏进来。
+	// Usage folding is process-level state: each test starts from an empty ledger, otherwise consumption from an earlier test would leak in.
 	grantUsage = newUsageLedger()
-	// 批准目录要求 root 属主;测试进程不是 root,把"预期的属主"对齐到当前用户,
-	// 让"批准可信 ⇒ 执行"这条路径可测。属主不符的拒绝由专门用例覆盖。
+	// The approvals dir requires root ownership; the test process is not root, so align the "expected owner" to the current user
+	// to make the "trusted approval ⇒ execute" path testable. Owner-mismatch rejection is covered by dedicated tests.
 	oldUID := approvalDirOwnerUID
 	approvalDirOwnerUID = uint32(os.Geteuid())
 	t.Cleanup(func() { approvalDirOwnerUID = oldUID })
 	return f
 }
 
-// signerConfig 给出出厂预设 + 一个能签本机用户的签发者。
-// 非 root 测试用户必须显式出现在名单里 —— 这正是"伪造 issued_by 无效"的前提。
+// signerConfig returns the factory presets + one signer allowed to sign for the local user.
+// The non-root test user must appear explicitly in the allowlist — this is the premise of "forged issued_by is invalid".
 func signerConfig(t *testing.T) *autonomy.Config {
 	t.Helper()
 	cfg := autonomy.Default()
@@ -118,7 +118,7 @@ func signerConfig(t *testing.T) *autonomy.Config {
 	return &cfg
 }
 
-// writeGrantFile 落一张条子:文件属主天然是当前测试用户,也就是消费侧认定的签发者。
+// writeGrantFile writes one grant: the file owner is naturally the current test user, which is the issuer recognized by the consuming side.
 func writeGrantFile(t *testing.T, dir string, g grant.Grant) string {
 	t.Helper()
 	data, err := json.Marshal(g)
@@ -132,8 +132,8 @@ func writeGrantFile(t *testing.T, dir string, g grant.Grant) string {
 	return path
 }
 
-// makeGrant 造一张形态合法的条子。到期时间早于签发时间时自动把签发时间再往前挪,
-// 这样"过期条子"用例不会先倒在 Parse 的时序校验上。
+// makeGrant builds a shape-valid grant. If expiry precedes issue time, issue time is moved earlier automatically,
+// so "expired grant" tests do not fail early on Parse's ordering check.
 func makeGrant(id, scope string, maxUses int, expiresIn time.Duration) grant.Grant {
 	now := time.Now().UTC()
 	expiresAt := now.Add(expiresIn)
@@ -151,7 +151,7 @@ func makeGrant(id, scope string, maxUses int, expiresIn time.Duration) grant.Gra
 	}
 }
 
-// writeApproval 落一条批准记录:与 daedalus-tx approve 的线上形状逐字一致。
+// writeApproval writes an approval record: verbatim match with the wire shape of daedalus-tx approve.
 func writeApproval(t *testing.T, dir, id, argvSHA, approvedBy string) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -160,7 +160,7 @@ func writeApproval(t *testing.T, dir, id, argvSHA, approvedBy string) string {
 	rec := map[string]any{
 		"id":          id,
 		"argv_sha256": argvSHA,
-		// 请求者权威 = 待办文件的 stat 属主;测试进程写待办,所以请求者就是自己。
+		// Requester authority = the pending file's stat owner; the test process writes pending, so the requester is itself.
 		"requested_by_uid": executorUID,
 		"approved_by":      approvedBy,
 		"approved_at":      time.Now().UTC().Format(time.RFC3339),
@@ -176,8 +176,8 @@ func writeApproval(t *testing.T, dir, id, argvSHA, approvedBy string) string {
 	return path
 }
 
-// testArgvSHA256 独立复刻"被批准的是哪条 argv"的指纹算法(NUL 连接后 sha256)。
-// 刻意不复用生产代码的助手:用例要能证明契约,而不是证明实现自己跟自己对得上。
+// testArgvSHA256 independently replicates the fingerprint algorithm for "which argv was approved" (sha256 over NUL-joined elements).
+// Deliberately does not reuse production helpers: the test must prove the contract, not that the implementation agrees with itself.
 func testArgvSHA256(argv []string) string {
 	sum := sha256.Sum256([]byte(strings.Join(argv, "\x00")))
 	return hex.EncodeToString(sum[:])
@@ -210,7 +210,7 @@ func readAuditLines(t *testing.T, path string) []auditLine {
 	return lines
 }
 
-// readCalls 读假 CLI 的调用流水(每行一条 argv)。
+// readCalls reads the fake CLI call log (one argv per line).
 func readCalls(t *testing.T, path string) []string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -229,7 +229,7 @@ func readCalls(t *testing.T, path string) []string {
 	return out
 }
 
-// subcommands 只留每条 argv 的子命令名,便于断言执行路径。
+// subcommands keeps only the subcommand name of each argv, making execution-path assertions easy.
 func subcommands(calls []string) []string {
 	out := make([]string, 0, len(calls))
 	for _, line := range calls {

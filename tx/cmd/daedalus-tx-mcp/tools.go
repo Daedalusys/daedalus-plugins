@@ -1,9 +1,9 @@
-// tools.go —— 七个工具的注册。工具名与 manifest.tools 逐字一致(76 脚本构建期
-// 交叉核对 manifest ↔ 二进制 tools/list,漂移即构建失败)。
+// tools.go — registration of the seven tools. Tool names match manifest.tools verbatim (the
+// 76 script cross-checks manifest ↔ binary tools/list at build time; drift fails the build).
 //
-// tx_preview / tx_apply 是判定与执行面,tx_status / tx_list / tx_pending / tx_grants
-// 是只读面,tx_rollback 是"重新判定后再执行"的写面 —— 七个工具一次定死,客户端
-// 看到的契约不随实现进度变。
+// tx_preview / tx_apply are classification and execution, tx_status / tx_list / tx_pending /
+// tx_grants are read-only, tx_rollback is "reclassify then execute" — all seven are fixed up
+// front so the contract clients see does not drift with implementation progress.
 package main
 
 import (
@@ -19,15 +19,16 @@ import (
 )
 
 func newServer(cfg *autonomy.Config) *mcp.Server {
-	// 条子用量在进程启动时折叠一次:之后以内存计数判定,不再逐次读 append-only
-	// 记账。折叠失败只记 stderr —— 第二档会在消费时 fail-closed,不影响只读工具。
+	// Grant usage is folded once at process startup: decisions then use memory counts, not
+	// re-reading the append-only log each time. Fold failure only logs to stderr — tier 2 will
+	// fail closed on consumption and read-only tools are unaffected.
 	if err := grantUsage.load(); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: 条子用量折叠失败(第二档将 fail-closed): %v\n", serverName, err)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: version.Version}, nil)
 
-	// go-sdk 的 DestructiveHint/OpenWorldHint 是 *bool 且未导出取址助手,
-	// 按家族实证形态用局部变量取址。
+	// go-sdk's DestructiveHint/OpenWorldHint are *bool without an exported address helper;
+	// take addresses of locals, matching the family's observed shape.
 	notDestructive := false
 	destructive := true
 	closedWorld := false
@@ -37,7 +38,7 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		IdempotentHint:  true,
 		OpenWorldHint:   &closedWorld,
 	}
-	// 写面工具如实标成可破坏:即使本阶段是占位实现,注解也是客户端的前置预期。
+	// Write-surface tools are honestly marked destructive: even as a placeholder in this phase, annotations set client expectations up front.
 	writeAnnotations := &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: &destructive,
@@ -60,9 +61,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				// 不用 enum 把 kind/动作拦在 schema 层:设计要求拒绝面统一返回
-				// 结构化原因(unsupported_kind / unsupported_desired_state),而不是
-				// 各客户端文案不同的 schema 校验错误。
+				// Do not use enum to block kind/action at the schema layer: the design requires
+				// rejections to return unified structured reasons (unsupported_kind /
+				// unsupported_desired_state), rather than client-specific schema validation messages.
 				"kind":          {Type: "string", Description: "对象类型:service|task|container。"},
 				"name":          {Type: "string", Description: "目标名:service 以 .service 结尾;task 以 .timer 结尾;container 用容器名字符集(不做隐式补后缀)。"},
 				"desired_state": {Type: "string", Description: "期望状态:service=started/stopped/restarted/enabled/disabled;task=enabled/disabled;container=started/stopped/absent。"},
@@ -75,11 +76,12 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		if serr != nil {
 			return errorResult(serr), nil, nil
 		}
-		// v1 只寻址 systemd 用户域:service.set 适配器 argv 恒 --user,
-		// service-observe 也只看用户域;system 域无从观测,自然落第三档。
+		// v1 addresses only the systemd user domain: the service.set adapter argv always carries
+		// --user, and service-observe also reads only the user domain; the system domain cannot be
+		// observed and naturally lands in tier 3.
 		//
-		// 只读观测按 kind 取:service → service-observe,task → task-observe,
-		// container → container-observe;查不到 ⇒ known=false ⇒ 属性未知闸门 ⇒ 最严档。
+		// Read-only observation is selected per kind: service → service-observe, task → task-observe,
+		// container → container-observe; not found ⇒ known=false ⇒ unknown-attribute gate ⇒ strictest tier.
 		obs := observeForKind(in.Kind, unit)
 		view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 		if serr != nil {
@@ -246,16 +248,16 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 	return server
 }
 
-// rollbackResult 把回滚拒绝写成 isError 结果:没有执行就是失败,不能让客户端把
-// "被拒"读成"回滚完成"。
+// rollbackResult renders a rollback rejection as an isError result: not executing is a
+// failure, and clients must not read "rejected" as "rollback completed".
 func rollbackResult(rej *rollbackRejection) *mcp.CallToolResult {
 	res := jsonResult(rej)
 	res.IsError = true
 	return res
 }
 
-// rejectionResult 把结构化拒绝写成 isError 结果:没有执行就是失败,不能让客户端
-// 把"出了个待办/被拒"读成成功。
+// rejectionResult renders a structured rejection as an isError result: not executing is a
+// failure, and clients must not read "a pending was emitted / rejected" as success.
 func rejectionResult(rej *applyRejection) *mcp.CallToolResult {
 	res := jsonResult(rej)
 	res.IsError = true

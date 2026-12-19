@@ -1,9 +1,10 @@
 package main
 
-// rollback_kinds_test.go —— 回滚面按适配器反查 kind。
+// rollback_kinds_test.go — the rollback surface reverse-looks up kind from the adapter.
 //
-// 回滚不是免票通道:task/container 的观测取不到(属性未知)⇒ 恒第三档 ⇒ 被 MCP
-// 回滚时必须整笔拒绝,且一次都不调用 CLI 的 rollback 子命令 —— 失败发生在副作用之前。
+// Rollback is not a free pass: task/container observation is unavailable (attributes unknown)
+// ⇒ always tier 3 ⇒ MCP rollback must reject the whole transaction and never call the CLI's
+// rollback subcommand once — failure happens before side effects.
 
 import (
 	"testing"
@@ -11,8 +12,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/autonomy"
 )
 
-// task.set 的事务:回滚时重新判定恒第三档(观测取不到 ⇒ 属性未知)⇒ 整笔拒绝,
-// CLI 的 rollback 不被调用。
+// task.set transaction: reclassification on rollback is always tier 3 (observation
+// unavailable ⇒ attributes unknown) ⇒ whole rollback rejected, CLI rollback not called.
 func TestRollbackTaskDeniedAsHumanTier(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -34,7 +35,7 @@ func TestRollbackTaskDeniedAsHumanTier(t *testing.T) {
 	}
 }
 
-// container.set 的事务:同上。
+// container.set transaction: same as above.
 func TestRollbackContainerDeniedAsHumanTier(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -56,7 +57,7 @@ func TestRollbackContainerDeniedAsHumanTier(t *testing.T) {
 	}
 }
 
-// service.set 的既有行为不变:非第三档目标照常回滚。
+// service.set's existing behavior unchanged: non-tier-3 targets roll back normally.
 func TestRollbackServiceUnchanged(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +

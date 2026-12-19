@@ -1,10 +1,12 @@
 package main
 
-// apply_argv_binding_test.go —— 批准指纹与事务两键的结构绑定。
+// apply_argv_binding_test.go — structural binding between the approved fingerprint and the
+// transaction's two keys.
 //
-// 人批准的是 argv,事务走的是两键(name + desired_state)。两张表各算各的,
-// 改一处就会"批准的是一条命令、执行的是另一个动作"。所以两键必须从 argv
-// 反解,而不是从请求里抄 —— 这里用逐动词的往返用例把这条绑定钉死。
+// Humans approve argv, while transactions use two keys (name + desired_state). If the two
+// tables compute independently, one edit yields "approved one command, executed another".
+// Hence the two keys must be parsed from argv, not copied from the request — per-verb
+// round-trip cases pin that binding down.
 
 import (
 	"fmt"
@@ -12,8 +14,9 @@ import (
 	"testing"
 )
 
-// serviceVerbCases 是动词表的期望映射:字面量写死,不从生产表派生 —— 用例要能
-// 证明契约,而不是证明实现自己跟自己对得上。
+// serviceVerbCases is the expected mapping of the verb table: hard-coded literals, not derived
+// from the production table — the test must prove the contract, not that the implementation
+// agrees with itself.
 var serviceVerbCases = []struct {
 	desiredState string
 	verb         string
@@ -25,8 +28,8 @@ var serviceVerbCases = []struct {
 	{desiredState: "disabled", verb: "disable"},
 }
 
-// 逐动词:期望状态→动词、动词→期望状态、argv→两键 三条路必须互相闭合。
-// 任何一处映射被改坏,这个用例都必须变红。
+// Per verb: desired state→verb, verb→desired state, argv→two keys must all close.
+// Breaking any mapping must turn this test red.
 func TestServiceVerbTableRoundTrip(t *testing.T) {
 	for _, c := range serviceVerbCases {
 		t.Run(c.desiredState, func(t *testing.T) {
@@ -60,8 +63,9 @@ func TestServiceVerbTableRoundTrip(t *testing.T) {
 	}
 }
 
-// 事务的两键必须来自被批准的 argv:把 view 里的两键改成别的,propose 的 args
-// 仍必须是 argv 派生的那一份 —— 这就是"批准什么就执行什么"的绑定。
+// The transaction's two keys must come from the approved argv: tamper with the two keys in
+// view, and propose's args must still be the argv-derived ones — this is the "execute what was
+// approved" binding.
 func TestTransactionKeysAreDerivedFromArgv(t *testing.T) {
 	for _, c := range serviceVerbCases {
 		t.Run(c.desiredState, func(t *testing.T) {
@@ -71,7 +75,7 @@ func TestTransactionKeysAreDerivedFromArgv(t *testing.T) {
 			if serr != nil {
 				t.Fatalf("判定失败: %+v", serr)
 			}
-			// 模拟"两键与 argv 不同源":请求侧被改成了别的动作。
+			// Simulate "two keys not from the same source as argv": the request side is changed to another action.
 			view.Name = "tampered.service"
 			view.DesiredState = "tampered"
 
@@ -98,7 +102,7 @@ func TestTransactionKeysAreDerivedFromArgv(t *testing.T) {
 	}
 }
 
-// 反解不出两键的 argv 一律拒绝执行:绝不退回请求里的期望状态去猜。
+// Any argv whose two keys cannot be parsed is rejected: never fall back to the request's desired state to guess.
 func TestTransactionRejectsArgvWithoutTwoKeys(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
 	view, serr := buildPreview(kindService, "started", "demo.service", domainUser, defaultConfig(),
@@ -114,8 +118,8 @@ func TestTransactionRejectsArgvWithoutTwoKeys(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 三种 kind 的 argv 反解必须闭合:规范 argv → 意图 → 同一份 argv。
-// 反解是"批准什么就执行什么"的执行侧,反解不出就 fail-closed。
+// Argv parsing for all three kinds must close: canonical argv → intent → the same argv.
+// Parsing is the execution side of "execute what was approved"; failure to parse fails closed.
 func TestIntentFromArgvRoundTripPerKind(t *testing.T) {
 	cases := []struct {
 		kind         string
@@ -149,8 +153,8 @@ func TestIntentFromArgvRoundTripPerKind(t *testing.T) {
 	}
 }
 
-// 反解的输入是"待批准的文本",不是可信输入:多一个 token、动词不在表内、
-// 名字不过门、kind 与 argv 形态不符,一律反解不出。
+// The input to parsing is "text awaiting approval", not trusted input: an extra token, verb
+// off the table, name failing the gate, or kind/argv shape mismatch all fail to parse.
 func TestIntentFromArgvRejectsMalformed(t *testing.T) {
 	cases := []struct {
 		name string

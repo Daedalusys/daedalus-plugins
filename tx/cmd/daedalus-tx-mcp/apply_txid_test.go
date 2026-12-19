@@ -1,11 +1,13 @@
 package main
 
-// apply_txid_test.go —— 事务已建而后续步骤失败时,tx id 必须留在审计与拒绝体里。
+// apply_txid_test.go — when a transaction was created but a later step fails, the tx id must
+// remain in the audit and rejection body.
 //
-// begin 成功就意味着磁盘上已经有了一条 journal。后面 propose/apply 失败时若把 id
-// 丢掉,运维手里就只剩一个「没人指得到」的孤儿事务:既不知道该查哪条,也无法把
-// 失败的那次调用与 journal 关联。新 kind 让这条路径更常走(task/container 的
-// 目标不存在时 core 的 Propose 会直接拒),所以这条绑定必须钉死。
+// A successful begin already leaves a journal on disk. If propose/apply then fails and the id
+// is dropped, operators are left with an orphan transaction nobody can point to: they cannot
+// tell which one to inspect, nor tie the failed call to the journal. New kinds make this path
+// more common (core's Propose rejects directly when a task/container target does not exist),
+// so this binding must be pinned.
 
 import (
 	"strings"
@@ -14,7 +16,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pending"
 )
 
-// proposeFakeCLI:begin 正常给 id,propose 直接失败(模拟 core 拒「目标不存在」)。
+// proposeFakeCLI: begin returns an id normally, propose fails immediately (simulating core rejecting "target not found").
 const proposeFakeCLI = `printf '%s\n' "$*" >> "$TX_CALL_LOG"
 case "$1" in
   service-observe)
@@ -33,7 +35,7 @@ case "$1" in
     ;;
 esac`
 
-// auto 档(service + 已启用未运行)的 apply 直达 propose:失败时 tx id 不能丢。
+// apply for auto tier (service + enabled not running) goes straight to propose: a failure must not drop the tx id.
 func TestTxApplyKeepsTxIDWhenProposeFails(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
 	installFakeTxScript(t, proposeFakeCLI)
@@ -52,13 +54,14 @@ func TestTxApplyKeepsTxIDWhenProposeFails(t *testing.T) {
 	}
 }
 
-// task 的完整路径:人批准后执行才撞上 core 的 Propose 拒绝 —— 批准已被占掉,
-// 事务却留在磁盘上。这条路径最需要 tx id:人要知道该去哪条 journal 里收拾残局。
+// Full task path: execution after human approval hits core's Propose rejection — the approval
+// is already claimed, yet the transaction stays on disk. This path needs the tx id most:
+// humans must know which journal to clean up.
 func TestTxApplyKeepsTxIDForTaskAfterHumanApproval(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	installFakeTxScript(t, proposeFakeCLI)
 
-	// 第一次:apply 出待办(第三档)。
+	// First call: apply emits a pending record (tier 3).
 	_, rej := txApply(defaultConfig(), applyIn{Kind: kindTask, Name: "backup.timer", DesiredState: "enabled"})
 	if rej == nil || rej.PendingID == "" {
 		t.Fatalf("第一次 apply 应出待办: %+v", rej)
@@ -70,7 +73,7 @@ func TestTxApplyKeepsTxIDForTaskAfterHumanApproval(t *testing.T) {
 	}
 	writeApproval(t, f.approvals, pendingID, testArgvSHA256(argv), "root")
 
-	// 第二次:批准被消费,执行撞上 Propose 拒绝。
+	// Second call: approval is consumed and execution hits the Propose rejection.
 	_, rej = txApply(defaultConfig(), applyIn{Kind: kindTask, Name: "backup.timer", DesiredState: "enabled"})
 	if rej == nil || rej.Error != codeTxFailed {
 		t.Fatalf("期望 %s, 收到 %+v", codeTxFailed, rej)
