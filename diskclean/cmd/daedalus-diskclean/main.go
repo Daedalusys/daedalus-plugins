@@ -1,19 +1,25 @@
-// Command daedalus-diskclean 是磁盘清理能力 MCP 服务器(stdio JSON-RPC)。
+// Command daedalus-diskclean is the disk cleanup capability MCP server (stdio JSON-RPC).
 //
-// 提供 4 个工具:
-//   - disk_scan(只读):按 category 过滤扫描候选可清理项,返回每条估算大小与风险标签;
-//   - disk_estimate(只读):对选中项汇总,不消费 confirm_token;
-//   - disk_explain(只读):解释某目录为何存在 / 删了会怎样;
-//   - disk_clean(写型):必须配对 confirm_token,走 daedalus-tx 的 disk.clean
-//     适配器(事务通道 begin→propose→apply→rollback);写盘前经
-//     pathguard.ValidateWritePath 二档校验,失败 fail-closed 拒执行。
+// It exposes 4 tools:
+//   - disk_scan (read-only): scan candidate cleanable items filtered by category,
+//     returning each item's estimated size and risk label;
+//   - disk_estimate (read-only): aggregate selected items without consuming
+//     confirm_token;
+//   - disk_explain (read-only): explain why a directory exists / what happens if
+//     deleted;
+//   - disk_clean (mutating): requires a matching confirm_token and goes through
+//     daedalus-tx's disk.clean adapter (transactional
+//     begin→propose→apply→rollback); before writing, the second-tier
+//     pathguard.ValidateWritePath check applies and failure fails closed.
 //
-// 写型工具的 confirm_token 来自 daedalus-sdk/confirmation 通用契约(plan
-// "framework 缺口落地")。白名单启动时从 shared/policy.toml 读取并合并
-// [fs].allowed_dirs + [diskclean].allowed_write_dirs 注入 pathguard:缺失/损坏
-// 一律 fail-closed 拒启(回退 Default 需 DAEDALUS_POLICY_MODE=development 显式
-// opt-in)。长扫描经 MCP notifications/progress 上报进度,不打印日志以免污染
-// JSON-RPC 数据流。
+// The mutating tool's confirm_token comes from the generic
+// daedalus-sdk/confirmation contract. At startup the allowlist is read from
+// shared/policy.toml, merging [fs].allowed_dirs +
+// [diskclean].allowed_write_dirs into pathguard: missing or corrupt policy fails
+// closed and refuses to start (falling back to Default requires explicit
+// DAEDALUS_POLICY_MODE=development). Long scans report progress via MCP
+// notifications/progress instead of printing logs that would pollute the
+// JSON-RPC stream.
 package main
 
 import (
@@ -39,7 +45,7 @@ import (
 
 const serverName = "daedalus-diskclean"
 
-// category 标签全集;写型工具的 risk 分级由 riskForCategory 决定。
+// The full set of category labels; the mutating tool's risk grading is chosen by riskForCategory.
 const (
 	categoryJournal    = "journal"
 	categoryDNFCache   = "dnf_cache"
@@ -57,34 +63,34 @@ const (
 	defaultTopN         int   = 20
 	progressStep        int   = 50
 
-	// txBinary 是 daedalus-tx CLI 的镜像安装路径(direct argv spawn,不用 shell)。
+	// txBinary is the image's install path for the daedalus-tx CLI (direct argv spawn, no shell).
 	txBinary = "/usr/local/bin/daedalus-tx"
 )
 
-// MCP go-sdk v1.8.0 的 ToolAnnotations.DestructiveHint / OpenWorldHint 字段
-// 类型为 *bool,且 SDK 未导出取址助手,故按实证形态声明包级哨兵变量后取址
-// (直接写 plain false 字面量无法通过编译)。
+// In MCP go-sdk v1.8.0 ToolAnnotations.DestructiveHint / OpenWorldHint are
+// *bool and the SDK exports no address-of helper, so package-level sentinel
+// vars are declared and their addresses taken (plain false literals do not compile).
 var nonDestructive = false
 var isDestructive = true
 var closedWorld = false
 
 type (
-	// DiskScanInput 是 disk_scan 的入参。
+	// DiskScanInput is the input of disk_scan.
 	DiskScanInput struct {
 		Paths      []string `json:"paths" jsonschema:"Absolute paths within allowed directories to scan."`
 		MinSize    int64    `json:"min_size,omitempty" jsonschema:"Minimum size in bytes to report; defaults to 0."`
 		TopN       int      `json:"top_n,omitempty" jsonschema:"Maximum entries per category; defaults to 20."`
 		Categories []string `json:"categories,omitempty" jsonschema:"Filter categories: journal, dnf_cache, packagekit_cache, coredump, old_kernel, user_cache, tmp_old. Empty = all."`
 	}
-	// DiskEstimateInput 是 disk_estimate 的入参(只读,不发 token)。
+	// DiskEstimateInput is the input of disk_estimate (read-only, issues no token).
 	DiskEstimateInput struct {
 		Paths []string `json:"paths" jsonschema:"Paths to estimate; must be within allowed directories."`
 	}
-	// DiskExplainInput 是 disk_explain 的入参。
+	// DiskExplainInput is the input of disk_explain.
 	DiskExplainInput struct {
 		Path string `json:"path" jsonschema:"Absolute path within allowed directories to explain."`
 	}
-	// DiskCleanInput 是 disk_clean 的入参(写型,需 confirm_token + tx)。
+	// DiskCleanInput is the input of disk_clean (mutating, needs confirm_token + tx).
 	DiskCleanInput struct {
 		PlanID       string   `json:"plan_id" jsonschema:"Plan ID from the scan/estimate phase."`
 		ConfirmToken string   `json:"confirm_token" jsonschema:"Single-use confirmation token."`
@@ -141,9 +147,10 @@ func main() {
 	}
 }
 
-// applyPolicy 加载策略并把 [fs].allowed_dirs ∪ [diskclean].allowed_write_dirs
-// 注入 pathguard 包级白名单。policy.LoadOrDefault 缺失默认 fail-closed,仅
-// development opt-in 才回退 Default()。
+// applyPolicy loads policy and injects [fs].allowed_dirs ∪
+// [diskclean].allowed_write_dirs into pathguard's package-level allowlist.
+// policy.LoadOrDefault defaults missing policy to fail-closed; only development
+// opt-in falls back to Default().
 func applyPolicy() error {
 	p, err := policy.LoadOrDefault()
 	if err != nil {
@@ -207,8 +214,10 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// diskScan 只读扫描:每个 path 走 pathguard.ValidatePath 读档校验,walker 分类
-// 收集,按 size 降序、每 category 取 topN;每 progressStep 个文件上报 progress。
+// diskScan is read-only scanning: each path passes the read-tier
+// pathguard.ValidatePath check, the walker classifies and collects, sorted by
+// size descending and capped at topN per category; progress is reported every
+// progressStep files.
 func diskScan(ctx context.Context, req *mcp.CallToolRequest, in DiskScanInput) (*mcp.CallToolResult, any, error) {
 	if len(in.Paths) == 0 {
 		recordAudit("disk_scan", "denied", map[string]any{}, errors.New("empty paths"))
@@ -250,7 +259,7 @@ func diskScan(ctx context.Context, req *mcp.CallToolRequest, in DiskScanInput) (
 	return jsonResult(out), nil, nil
 }
 
-// diskEstimate 只读汇总,不消费 token,不生成新 token。
+// diskEstimate is a read-only summary; it consumes no token and creates no new token.
 func diskEstimate(ctx context.Context, _ *mcp.CallToolRequest, in DiskEstimateInput) (*mcp.CallToolResult, any, error) {
 	if len(in.Paths) == 0 {
 		recordAudit("disk_estimate", "denied", map[string]any{}, errors.New("empty paths"))
@@ -276,7 +285,7 @@ func diskEstimate(ctx context.Context, _ *mcp.CallToolRequest, in DiskEstimateIn
 	return jsonResult(out), nil, nil
 }
 
-// diskExplain 返回某路径的 category 与解释文本(硬编码分类 → 解释字符串)。
+// diskExplain returns a path's category and explanation text (hardcoded classification → explanation strings).
 func diskExplain(ctx context.Context, _ *mcp.CallToolRequest, in DiskExplainInput) (*mcp.CallToolResult, any, error) {
 	if in.Path == "" {
 		recordAudit("disk_explain", "denied", map[string]any{}, errors.New("empty path"))
@@ -300,12 +309,13 @@ func diskExplain(ctx context.Context, _ *mcp.CallToolRequest, in DiskExplainInpu
 	return jsonResult(out), nil, nil
 }
 
-// diskClean 写型工具三段流程:
-//  1. confirmation.VerifyConfirmToken 校验并消费 token(单次有效);
-//  2. 每个 path 走 pathguard.ValidateWritePath 二档校验(拒写只读系统目录 +
-//     敏感文件 + 强制完整 realpath);
-//  3. spawn /usr/local/bin/daedalus-tx 子命令序列 begin→propose→apply(直 argv,
-//     不经 sh -c),捕获 tx_id 返回。
+// diskClean is the mutating tool's three-stage flow:
+//  1. confirmation.VerifyConfirmToken verifies and consumes the token (single use);
+//  2. each path passes the second-tier pathguard.ValidateWritePath check
+//     (rejects writes to read-only system dirs + sensitive files + requires a
+//     full realpath);
+//  3. spawns /usr/local/bin/daedalus-tx subcommands begin→propose→apply (direct
+//     argv, never sh -c) and captures tx_id for the reply.
 func diskClean(ctx context.Context, _ *mcp.CallToolRequest, in DiskCleanInput) (*mcp.CallToolResult, any, error) {
 	if in.PlanID == "" || in.ConfirmToken == "" {
 		recordAudit("disk_clean", "denied", map[string]any{}, errors.New("plan_id and confirm_token required"))
@@ -316,14 +326,14 @@ func diskClean(ctx context.Context, _ *mcp.CallToolRequest, in DiskCleanInput) (
 		return toolError(errors.New("paths must contain at least one directory")), nil, nil
 	}
 
-	// 1. confirm_token 校验(成功即消费)。
+	// 1. confirm_token verification (consumed on success).
 	tok := confirmation.ConfirmToken{Token: in.ConfirmToken, SubjectID: in.PlanID}
 	if err := confirmation.VerifyConfirmToken(in.PlanID, tok); err != nil {
 		recordAudit("disk_clean", "denied", map[string]any{"plan_id": in.PlanID}, err)
 		return toolError(fmt.Errorf("confirm_token 校验失败: %w", err)), nil, nil
 	}
 
-	// 2. 写二档校验。
+	// 2. Write second-tier check.
 	cleanPaths := make([]string, 0, len(in.Paths))
 	for _, p := range in.Paths {
 		safe, err := pathguard.ValidateWritePath(p)
@@ -334,7 +344,7 @@ func diskClean(ctx context.Context, _ *mcp.CallToolRequest, in DiskCleanInput) (
 		cleanPaths = append(cleanPaths, safe)
 	}
 
-	// 3. daedalus-tx 子命令序列。
+	// 3. daedalus-tx subcommand sequence.
 	txID, err := runDiskCleanTx(ctx, in.PlanID, cleanPaths)
 	if err != nil {
 		recordAudit("disk_clean", "error", map[string]any{"plan_id": in.PlanID, "tx_error": err.Error()}, err)
@@ -346,8 +356,9 @@ func diskClean(ctx context.Context, _ *mcp.CallToolRequest, in DiskCleanInput) (
 	return jsonResult(out), nil, nil
 }
 
-// runDiskCleanTx 直 argv 序列化调用 daedalus-tx:begin → propose → apply。
-// 无 shell 包装(sh -c / bash -c 被红线禁用);任一步失败立即返错。
+// runDiskCleanTx invokes daedalus-tx with direct argv: begin → propose → apply.
+// No shell wrapper (sh -c / bash -c is a red-line ban); any failing step returns
+// an error immediately.
 func runDiskCleanTx(ctx context.Context, planID string, paths []string) (string, error) {
 	args, err := json.Marshal(map[string]any{"paths": paths, "plan_id": planID})
 	if err != nil {
@@ -379,8 +390,8 @@ func runDiskCleanTx(ctx context.Context, planID string, paths []string) (string,
 	return txID, nil
 }
 
-// reportProgress 经 MCP 协议级 notifications/progress 上报处理进度;req 或
-// req.Session 为 nil(直接单测调用)时静默跳过。
+// reportProgress reports progress via MCP protocol-level notifications/progress;
+// silently skipped when req or req.Session is nil (direct unit-test call).
 func reportProgress(ctx context.Context, req *mcp.CallToolRequest, token string, n int) {
 	if req == nil || req.Session == nil {
 		return

@@ -13,9 +13,10 @@ import (
 	"github.com/Daedalusys/daedalus-plugins/organize/internal/classify"
 )
 
-// scanForPlan 是 organize_plan 阶段的扫描与分类核心:栈式深搜,跳过符号链接,
-// 按 rule 决定每个文件的 dest dir。冲突分两类:dest 真实已存在(磁盘冲突)
-// 与 dest 在本 plan 内被多次命中(plan 内冲突)。
+// scanForPlan is the scan and classify core of the organize_plan phase: it
+// skips symlinks and chooses each file's dest dir by rule. Conflicts come in
+// two kinds: dest already exists on disk (disk conflict) and dest hit multiple
+// times within this plan (in-plan conflict).
 func scanForPlan(ctx context.Context, req *mcp.CallToolRequest, root, rule string) ([]moveEntry, []conflictEntry, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -72,7 +73,7 @@ func scanForPlan(ctx context.Context, req *mcp.CallToolRequest, root, rule strin
 	return moves, conflicts, nil
 }
 
-// dirForRule 把单文件按 rule 映射到目标子目录名(相对 source_dir)。
+// dirForRule maps one file to its target subdirectory name (relative to source_dir) by rule.
 func dirForRule(path string, info os.FileInfo, rule string) (string, error) {
 	switch rule {
 	case ruleByType:
@@ -96,7 +97,7 @@ func dirForRule(path string, info os.FileInfo, rule string) (string, error) {
 	return "", fmt.Errorf("未知 rule: %q", rule)
 }
 
-// sizeBucket 把字节数落桶:四个固定桶,边界含下界不含上界,>100MB 兜底。
+// sizeBucket buckets a byte count into four fixed buckets, lower bound inclusive and upper bound exclusive, with >100MB as the catch-all.
 func sizeBucket(n int64) string {
 	const (
 		mb1   = int64(1) << 20
@@ -115,8 +116,9 @@ func sizeBucket(n int64) string {
 	}
 }
 
-// resolveConflicts 按 strategy 处理冲突:rename 追加 " (1)" " (2)" 后缀,
-// skip 移除冲突项;abort 调用方在 preview/apply 阶段已先 return。
+// resolveConflicts handles conflicts by strategy: rename appends " (1)" " (2)"
+// suffixes, skip removes conflict entries; for abort the caller already
+// returned earlier in preview/apply.
 func resolveConflicts(plan *storedPlan, strategy string) []moveEntry {
 	if len(plan.Conflicts) == 0 {
 		return append([]moveEntry{}, plan.Moves...)
@@ -146,8 +148,9 @@ func resolveConflicts(plan *storedPlan, strategy string) []moveEntry {
 	return out
 }
 
-// uniquePath 在 to 已被占用时生成 " (1)" / " (2)" ... 后缀的新路径。
-// usedTo 是本次 final 列表内已分配的 to 集合,避免重名落盘。
+// uniquePath generates a new path with a " (1)" / " (2)" ... suffix when to is
+// already taken. usedTo is the set of to values already allocated in this final
+// list, preventing name collisions on disk.
 func uniquePath(to string, usedTo map[string]struct{}) string {
 	dir := filepath.Dir(to)
 	base := filepath.Base(to)

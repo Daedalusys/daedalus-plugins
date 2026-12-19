@@ -1,6 +1,7 @@
-// daedalus-sysinfo 的行为测试:内存内 MCP 往返断言 tools/list 与
-// sysinfo_server.py 同名/同描述/同注解,并用 testdata 根目录 +
-// 注入 exec/disk 做无特权、无 ip/rpm 依赖的端到端验证。
+// Behavior tests for daedalus-sysinfo: in-memory MCP round trips assert
+// tools/list matches sysinfo_server.py in names/descriptions/annotations, and
+// use a testdata root + injected exec/disk for unprivileged end-to-end
+// verification with no ip/rpm dependency.
 package main
 
 import (
@@ -22,8 +23,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/sysinfo"
 )
 
-// TestMain 把审计链指向临时文件,避免测试期工具调用尝试写默认 /var/log
-// 落点产生无关警告噪声。
+// TestMain points the audit chain at a temp file so tool calls during tests do
+// not try writing the default /var/log destination and emit unrelated warning
+// noise.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-sysinfo-audit-main-*")
 	if err != nil {
@@ -36,7 +38,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeExec 脚本化命令替身(耗尽后重复最后一步)。
+// fakeExec is a scripted command double (repeats the last step after exhaustion).
 type fakeExec struct {
 	calls [][]string
 	steps []fakeStep
@@ -58,7 +60,7 @@ func (f *fakeExec) run(_ context.Context, name string, args []string) (string, s
 	return s.stdout, s.stderr, s.code, s.err
 }
 
-// connectSession 建立内存内客户端/服务器会话(冒烟同形态)。
+// connectSession builds an in-memory client/server session (same shape as smoke).
 func connectSession(t *testing.T, svc *sysinfo.Service) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer(svc)
@@ -86,7 +88,7 @@ func connectSession(t *testing.T, svc *sysinfo.Service) (*mcp.ClientSession, con
 	return session, ctx
 }
 
-// callToolJSON 调用无参工具,断言非错误并把文本块解析为 JSON map。
+// callToolJSON calls a no-arg tool, asserts non-error and parses the text block into a JSON map.
 func callToolJSON(t *testing.T, session *mcp.ClientSession, ctx context.Context, tool string) map[string]any {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool})
@@ -103,7 +105,8 @@ func callToolJSON(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	if res.IsError {
 		t.Fatalf("tools/call %s 返回错误: %s", tool, text.Text)
 	}
-	// py 版工具返回 dict → 文本必须是合法 JSON 对象(indent=2 序列化)。
+	// The py version's tools return dict → the text must be a valid JSON object
+	// (indent=2 serialized).
 	var out map[string]any
 	if err := json.Unmarshal([]byte(text.Text), &out); err != nil {
 		t.Fatalf("tools/call %s 回包非 JSON 对象: %v (%q)", tool, err, text.Text)
@@ -111,10 +114,12 @@ func callToolJSON(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	return out
 }
 
-// testdataRoot 定位 daedalus-sdk/sysinfo/testdata/<name>(fixture 单一来源,
-// 随包迁入 SDK,避免在 cmd 测试里复制 testdata)。
-// 从本测试文件所在目录起逐级向上搜索,返回首个包含该 fixture 的祖先目录;
-// 兼容本地三仓平级布局(上 4 级)与 CI 中 SDK 位于 workspace 子目录(上 3 级)。
+// testdataRoot locates daedalus-sdk/sysinfo/testdata/<name> (single fixture
+// source, moved into the SDK with the package to avoid copying testdata in cmd
+// tests). Searches upward from this test file's directory and returns the first
+// ancestor containing the fixture; compatible with the local three-repo sibling
+// layout (4 levels up) and CI where the SDK sits in a workspace subdirectory (3
+// levels up).
 func testdataRoot(t *testing.T, name string) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
@@ -135,8 +140,9 @@ func testdataRoot(t *testing.T, name string) string {
 	return ""
 }
 
-// TestToolsList_MatchesPySpec 断言 3 个工具与 py 函数同名、只读注解齐备、
-// 无参 schema 为 {"type":"object"}。
+// TestToolsList_MatchesPySpec asserts the 3 tools have the same names as the py
+// functions, read-only annotations are present and the no-arg schema is
+// {"type":"object"}.
 func TestToolsList_MatchesPySpec(t *testing.T) {
 	session, ctx := connectSession(t, sysinfo.NewService(nil, testdataRoot(t, "root"), nil))
 	res, err := session.ListTools(ctx, nil)
@@ -154,7 +160,7 @@ func TestToolsList_MatchesPySpec(t *testing.T) {
 		byName[tool.Name] = tool
 	}
 	slices.Sort(names)
-	// 与 sysinfo_server.py 函数名逐字一致。
+	// Verbatim against sysinfo_server.py function names.
 	if want := []string{"hardware_info", "network_status", "os_release"}; !slices.Equal(names, want) {
 		t.Errorf("工具名 = %v, want %v", names, want)
 	}
@@ -173,7 +179,7 @@ func TestToolsList_MatchesPySpec(t *testing.T) {
 		}
 	}
 
-	// 描述关键句(逐字 docstring 对照表在证据文件)。
+	// Description key sentences.
 	if !strings.Contains(byName["os_release"].Description, "解析并返回操作系统发行版信息（只读）。") {
 		t.Errorf("os_release 描述漂移: %q", byName["os_release"].Description)
 	}
@@ -185,7 +191,7 @@ func TestToolsList_MatchesPySpec(t *testing.T) {
 	}
 }
 
-// TestOSRelease_EndToEnd 验证 os_release 工具回包 = testdata 解析结果。
+// TestOSRelease_EndToEnd verifies the os_release tool reply equals the testdata parse result.
 func TestOSRelease_EndToEnd(t *testing.T) {
 	session, ctx := connectSession(t, sysinfo.NewService(nil, testdataRoot(t, "root"), nil))
 	out := callToolJSON(t, session, ctx, "os_release")
@@ -197,7 +203,7 @@ func TestOSRelease_EndToEnd(t *testing.T) {
 	}
 }
 
-// TestHardwareInfo_EndToEnd 验证三层结构、内存白名单与 disk 的 GB/字节双形态。
+// TestHardwareInfo_EndToEnd verifies the three-layer structure, memory allowlist and disk's dual GB/bytes shape.
 func TestHardwareInfo_EndToEnd(t *testing.T) {
 	const gib = 1024 * 1024 * 1024
 	svc := sysinfo.NewService(nil, testdataRoot(t, "root"), func(string) (sysinfo.DiskUsage, error) {
@@ -222,8 +228,8 @@ func TestHardwareInfo_EndToEnd(t *testing.T) {
 	}
 }
 
-// TestNetworkStatus_EndToEnd_FallbackToNetDev 无 ip 环境(注入启动异常)下
-// 端到端落到 /proc/net/dev 样本。
+// TestNetworkStatus_EndToEnd_FallbackToNetDev: with no ip environment
+// (injected startup error), end-to-end falls back to the /proc/net/dev sample.
 func TestNetworkStatus_EndToEnd_FallbackToNetDev(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{err: errors.New(`exec: "ip": executable file not found in $PATH`)}}}
 	svc := sysinfo.NewService(fe.run, testdataRoot(t, "root"), nil)
@@ -238,14 +244,14 @@ func TestNetworkStatus_EndToEnd_FallbackToNetDev(t *testing.T) {
 	if lo["rx_bytes"] != float64(11111) || lo["tx_bytes"] != float64(22222) {
 		t.Errorf("lo = %v", ifaces["lo"])
 	}
-	// 两级 ip 都尝试过才落到第三级。
+	// Both ip levels are tried before falling to the third.
 	want := [][]string{{"ip", "-j", "addr", "show"}, {"ip", "addr", "show"}}
 	if !slices.EqualFunc(fe.calls, want, slices.Equal) {
 		t.Errorf("调用序列 = %v, want %v", fe.calls, want)
 	}
 }
 
-// TestNetworkStatus_EndToEnd_IpJson 一级命中时直接返回 interfaces 数组。
+// TestNetworkStatus_EndToEnd_IpJson: a first-level hit returns the interfaces array directly.
 func TestNetworkStatus_EndToEnd_IpJson(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{stdout: `[{"ifname":"eth0","operstate":"UP"}]`, code: 0}}}
 	svc := sysinfo.NewService(fe.run, testdataRoot(t, "emptyroot"), nil)
@@ -260,8 +266,8 @@ func TestNetworkStatus_EndToEnd_IpJson(t *testing.T) {
 	}
 }
 
-// TestNetworkStatus_MisleadingSuccessSentinel 对抗:全部回退落空时必须给
-// py:196 的 error 键,而不是空/成功的假象。
+// TestNetworkStatus_MisleadingSuccessSentinel adversarial: when all fallbacks
+// fail, must supply the py error key rather than an empty/success illusion.
 func TestNetworkStatus_MisleadingSuccessSentinel(t *testing.T) {
 	fe := &fakeExec{steps: []fakeStep{{code: 127, stderr: "not found"}}}
 	svc := sysinfo.NewService(fe.run, testdataRoot(t, "emptyroot"), nil)
@@ -272,8 +278,9 @@ func TestNetworkStatus_MisleadingSuccessSentinel(t *testing.T) {
 	}
 }
 
-// TestHostOsReleaseReadable 冒烟:真实 "/" 根下 os-release 候选可读时,
-// 工具必须返回含 ID 或 NAME 的发行版信息(证明注入未破坏生产路径形态)。
+// TestHostOsReleaseReadable smoke: when an os-release candidate is readable
+// under the real "/" root, the tool must return distro info containing ID or
+// NAME (proving injection did not break production path shape).
 func TestHostOsReleaseReadable(t *testing.T) {
 	if _, err := os.Stat("/usr/lib/os-release"); err != nil {
 		if _, err2 := os.Stat("/etc/os-release"); err2 != nil {

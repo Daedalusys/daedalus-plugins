@@ -2,7 +2,7 @@ package classify
 
 import "testing"
 
-// Type 已知扩展名走索引:jpg→images,pdf→documents,mp3→music。
+// Type known extensions use the index: jpg→images, pdf→documents, mp3→music.
 func TestClassify_KnownExtensions(t *testing.T) {
 	cases := map[string]string{
 		"/tmp/photo.jpg": "images",
@@ -23,7 +23,7 @@ func TestClassify_KnownExtensions(t *testing.T) {
 	}
 }
 
-// Type 未知扩展名:扩展名查表未命中且 mime.TypeByExtension 也无已知顶级类型 → "other"。
+// Type unknown extension: extension table misses and mime.TypeByExtension has no known top-level type → "other".
 func TestClassify_UnknownExtension(t *testing.T) {
 	got, err := Type("/tmp/notes.zzzunknown")
 	if err != nil {
@@ -34,7 +34,7 @@ func TestClassify_UnknownExtension(t *testing.T) {
 	}
 }
 
-// Type 无扩展名:空扩展名直接走 "other" 兜底,不查 mime,不查索引。
+// Type no extension: empty extension goes straight to the "other" fallback, without mime or index lookups.
 func TestClassify_NoExtension(t *testing.T) {
 	got, err := Type("/tmp/Makefile")
 	if err != nil {

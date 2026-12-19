@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-release-sync.sh 的判定逻辑自检:用假 gh 与本地 git 仓库,不联网。
+# Self-test for check-release-sync.sh decision logic: uses a fake gh and local git repos, no network.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 fail=0
@@ -15,8 +15,9 @@ C1="$(git rev-parse HEAD)"
 echo b >> f && git add f && git commit -qm two
 C2="$(git rev-parse HEAD)"
 
-# 假 gh:按 FAKE_TARGET 返回 targetCommitish;请求 tagName 时按真实 --json 形态
-# 返回 "<tag> <target>" 一行(脚本的 latest 腿用 read 拆这两个字段)。
+# Fake gh: returns targetCommitish from FAKE_TARGET; on tagName requests returns
+# one line "<tag> <target>" matching the real --json shape (the script's latest
+# leg splits both fields with read).
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/gh" <<'EOS'
 #!/usr/bin/env bash
@@ -33,36 +34,39 @@ esac
 EOS
 chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH"
-# 自检声明「不联网」:把 REPO 指向本地仓库,resolve 的 ls-remote 兜底腿就不会外连。
+# The self-test declares "no network": point REPO at a local repo so resolve's
+# ls-remote fallback leg never calls out.
 export REPO="$tmp/repo"
 
-# 1) release 锚在 main HEAD → 一致
+# 1) release anchored at main HEAD → in sync
 out="$(FAKE_TARGET="$C2" MAIN_REF="$C2" bash "$HERE/check-release-sync.sh" 2>&1)" && rc=0 || rc=$?
 st 0 "$rc" "release 锚点 == main → 一致(0)"
 
-# 2) release 锚在旧 commit,main 已领先 → 不一致
+# 2) release anchored at an old commit while main has moved ahead → mismatch
 out="$(FAKE_TARGET="$C1" MAIN_REF="$C2" bash "$HERE/check-release-sync.sh" 2>&1)" && rc=0 || rc=$?
 st 1 "$rc" "main 领先 release → 失败(1)"
 if ! printf '%s' "$out" | grep -q "$C1"; then
     printf '  FAIL  报告里应出现 release 锚点 sha,实得: %s\n' "$out"; fail=$((fail + 1))
 fi
 
-# 3) targetCommitish 是分支名 → 必须解析成该分支当前 sha
+# 3) targetCommitish is a branch name → must resolve to that branch's current sha
 FAKE_TARGET="HEAD" MAIN_REF="$C2" bash "$HERE/check-release-sync.sh" >/dev/null 2>&1 && rc=0 || rc=$?
 st 0 "$rc" "targetCommitish 是分支名 → 解析后一致(0)"
 
-# 4) 无 release → 显式失败(2),不放行
+# 4) no release → explicit failure (2), not allowed through
 FAKE_NO_RELEASE=1 MAIN_REF="$C2" bash "$HERE/check-release-sync.sh" >/dev/null 2>&1 && rc=0 || rc=$?
 st 2 "$rc" "无 release → 显式失败(2)"
 
-# 5) 无法解析 release commit → 显式失败
+# 5) cannot resolve release commit → explicit failure
 FAKE_TARGET="nonexistent-ref" MAIN_REF="$C2" bash "$HERE/check-release-sync.sh" >/dev/null 2>&1 && rc=0 || rc=$?
 st 2 "$rc" "targetCommitish 解析失败 → 显式失败(2)"
 
-# 6) 分支名形态 + CI checkout 形态:只有 origin/main,没有本地 main。
-#    gh release create --target main 记的是裸分支名;actions/checkout 不建本地分支。
-#    REPO 指向不存在的路径 → ls-remote 兜底腿必失败,证明解析走的是本地
-#    origin/<branch> 而非联网(CI 里 persist-credentials=false,兜底腿不可靠)。
+# 6) branch-name form + CI checkout form: only origin/main exists, no local main.
+#    gh release create --target main records a bare branch name; actions/checkout
+#    does not create a local branch. REPO points at a nonexistent path → the
+#    ls-remote fallback leg must fail, proving resolution uses local
+#    origin/<branch> rather than the network (CI has persist-credentials=false,
+#    so the fallback leg is unreliable).
 git init -q --bare "$tmp/remote.git"
 git remote add origin "$tmp/remote.git"
 git push -q origin "$C2:refs/heads/main"
@@ -76,8 +80,9 @@ if ! printf '%s' "$out" | grep -q "^OK:"; then
     printf '  FAIL  应打印 OK 行,实得: %s\n' "$out"; fail=$((fail + 1))
 fi
 
-# 7) 远端解析出的 sha 不在本地对象库(分支未 fetch 的形态)→ 显式失败(2),
-#    不能拿 merge-base 的报错当"main 领先"输出误导性结论。
+# 7) The sha resolved from the remote is not in the local object store (branch
+#    not fetched) → explicit failure (2); must not output the misleading "main
+#    ahead" conclusion from a merge-base error.
 git init -q "$tmp/other" && cd "$tmp/other"
 git config user.email t@t && git config user.name t
 echo o > g && git add g && git commit -qm other
@@ -87,8 +92,10 @@ out="$(FAKE_TARGET="release-branch" MAIN_REF="origin/main" REPO="$tmp/remote.git
        bash "$HERE/check-release-sync.sh" 2>&1)" && rc=0 || rc=$?
 st 2 "$rc" "release 锚点对象不在本地 → 显式失败(2)"
 
-# 8) gh 报错(exit 1)但 stdout 仍有内容 → 必须显式失败(2),不得把半截输出当结论。
-#    这是 fail-open 最现实的入口:HTTP 502 / 限流时常先打一段 JSON 再非零退出。
+# 8) gh errors (exit 1) but stdout still has content → must explicitly fail (2),
+#    and must not treat partial output as a conclusion. This is the most
+#    realistic fail-open entry: HTTP 502 / rate limiting often print some JSON
+#    then exit nonzero.
 cat > "$tmp/bin/gh-broken" <<EOS
 #!/usr/bin/env bash
 printf 'v9.9.9 %s\n' "$C2"

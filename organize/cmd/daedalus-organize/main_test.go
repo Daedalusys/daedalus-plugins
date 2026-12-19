@@ -1,10 +1,11 @@
-// main_test.go —— organize 的工具层单元测试。
+// main_test.go — unit tests for organize's tool layer.
 //
-// 复用 fs 的 testdata/policy.toml 策略 fixture(白名单收缩为仅 /tmp),
-// 验证:
-//   - 2 个只读工具(organize_plan / organize_preview)路径校验 + 分类正确性;
-//   - 1 个写型工具(organize_apply)的 confirm_token 守门 + 越界拒绝;
-//   - applyPolicy 在 corrupt 与 missing policy 下 fail-closed。
+// Reuses the fs testdata/policy.toml policy fixture (allowlist shrunk to /tmp
+// only) to verify:
+//   - 2 read-only tools (organize_plan / organize_preview) path validation +
+//     classification correctness;
+//   - 1 mutating tool (organize_apply) confirm_token gate + out-of-scope denial;
+//   - applyPolicy fails closed under corrupt and missing policy.
 package main
 
 import (
@@ -21,8 +22,8 @@ import (
 
 const testPolicy = "testdata/policy.toml"
 
-// setupTestAllowedDirs 把 pathguard 的 AllowedDirs 设为 testPolicy 的白名单,
-// 模拟 applyPolicy() 的运行时入口;测试结束自动恢复。
+// setupTestAllowedDirs sets pathguard's AllowedDirs to testPolicy's allowlist,
+// exercising applyPolicy()'s runtime entry.
 func setupTestAllowedDirs(t *testing.T) {
 	t.Helper()
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join("testdata", "policy.toml"))
@@ -31,7 +32,7 @@ func setupTestAllowedDirs(t *testing.T) {
 	}
 }
 
-// mcpText 安全地从 MCP CallToolResult 提取文本(空结果返 "")。
+// mcpText safely extracts text from an MCP CallToolResult (empty result returns "").
 func mcpText(res *mcp.CallToolResult) string {
 	if res == nil || len(res.Content) == 0 {
 		return ""
@@ -42,7 +43,7 @@ func mcpText(res *mcp.CallToolResult) string {
 	return ""
 }
 
-// decodeJSON 把 MCP 文本载荷解码为 out;用于强类型断言测试输出字段。
+// decodeJSON decodes the MCP text payload into out; used for typed assertions on test output fields.
 func decodeJSON(t *testing.T, res *mcp.CallToolResult, out any) {
 	t.Helper()
 	if err := json.Unmarshal([]byte(mcpText(res)), out); err != nil {
@@ -50,7 +51,7 @@ func decodeJSON(t *testing.T, res *mcp.CallToolResult, out any) {
 	}
 }
 
-// mustCreateFile 在 dir 下创建 name + content,跳过 nil 错误分支(t.Helper 内)。
+// mustCreateFile creates name + content under dir, failing the test on any write error.
 func mustCreateFile(t *testing.T, dir, name string, content []byte) string {
 	t.Helper()
 	full := filepath.Join(dir, name)
@@ -60,7 +61,7 @@ func mustCreateFile(t *testing.T, dir, name string, content []byte) string {
 	return full
 }
 
-// setMTime 把 path 的 mtime 设置为给定时间(用于 by_date 测试)。
+// setMTime sets path's mtime to the given time (for by_date tests).
 func setMTime(t *testing.T, path string, tm time.Time) {
 	t.Helper()
 	if err := os.Chtimes(path, tm, tm); err != nil {
@@ -68,8 +69,9 @@ func setMTime(t *testing.T, path string, tm time.Time) {
 	}
 }
 
-// TestPlan_ByExt 验证 by_ext 规则按扩展名分目录:tmpdir 下建 .jpg/.pdf/.txt,
-// plan 阶段 3 个 moves,每条 to 的父目录名等于扩展名(小写)。
+// TestPlan_ByExt verifies the by_ext rule splits directories by extension:
+// create .jpg/.pdf/.txt under tmpdir and the plan phase has 3 moves, each to's
+// parent dir name equals the lowercase extension.
 func TestPlan_ByExt(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
@@ -107,8 +109,9 @@ func TestPlan_ByExt(t *testing.T) {
 	}
 }
 
-// TestPlan_ByDate 验证 by_date 规则按 mtime 年月分目录:2 个文件 mtime 跨
-// 2024-01 与 2024-03,plan 阶段 2 个 moves,dir_name = "YYYY/YYYY-MM"。
+// TestPlan_ByDate verifies the by_date rule splits directories by mtime
+// year-month: 2 files with mtimes spanning 2024-01 and 2024-03 produce 2 moves,
+// dir_name = "YYYY/YYYY-MM".
 func TestPlan_ByDate(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
@@ -144,13 +147,13 @@ func TestPlan_ByDate(t *testing.T) {
 	}
 }
 
-// TestPreview_RenameConflict 预创建目标 jpg/a.jpg,plan 后 preview 选 rename
-// 策略,期望 to 被改写为 ".../a (1).jpg"。
+// TestPreview_RenameConflict pre-creates target jpg/a.jpg, then preview with the
+// rename strategy is expected to rewrite to to ".../a (1).jpg".
 func TestPreview_RenameConflict(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
 	mustCreateFile(t, tmp, "a.jpg", []byte("orig"))
-	// 预创建冲突目标(模拟磁盘上已存在同名文件)。
+	// Pre-create the conflicting target (simulating an existing same-named file on disk).
 	if err := os.MkdirAll(filepath.Join(tmp, "jpg"), 0o755); err != nil {
 		t.Fatalf("mkdir jpg: %v", err)
 	}
@@ -189,7 +192,7 @@ func TestPreview_RenameConflict(t *testing.T) {
 	}
 }
 
-// TestPreview_Abort 选 abort 策略,期望 status=aborted 且不返回 final_moves。
+// TestPreview_Abort picks the abort strategy, expecting status=aborted and no final_moves.
 func TestPreview_Abort(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
@@ -222,12 +225,12 @@ func TestPreview_Abort(t *testing.T) {
 	}
 }
 
-// TestApply_RequiresValidToken 验证缺 token / 伪造 token 都被拒绝。
+// TestApply_RequiresValidToken verifies missing and forged tokens are both rejected.
 func TestApply_RequiresValidToken(t *testing.T) {
 	setupTestAllowedDirs(t)
 	ctx := context.Background()
 
-	// 缺 plan_id + token。
+	// Missing plan_id + token.
 	res, _, err := organizeApply(ctx, nil, OrganizeApplyInput{
 		ConflictStrategy: strategyRename,
 	})
@@ -238,7 +241,7 @@ func TestApply_RequiresValidToken(t *testing.T) {
 		t.Fatal("organizeApply 应在缺 token 时返 IsError")
 	}
 
-	// 伪造 token(plan_id 随意,token 没经过 GenerateConfirmToken 登记)。
+	// Forged token (arbitrary plan_id, token never registered via GenerateConfirmToken).
 	res, _, err = organizeApply(ctx, nil, OrganizeApplyInput{
 		PlanID:           "plan-forged-organize",
 		ConfirmToken:     "deadbeef-not-issued",
@@ -255,8 +258,9 @@ func TestApply_RequiresValidToken(t *testing.T) {
 	}
 }
 
-// TestApply_OutOfAllowedDirs 验证 source_dir 不在白名单(/etc)时 pathguard
-// 在 plan 阶段就拒绝,IsError 触发。
+// TestApply_OutOfAllowedDirs verifies that when source_dir is outside the
+// allowlist (/etc), pathguard rejects it already in the plan phase and IsError
+// triggers.
 func TestApply_OutOfAllowedDirs(t *testing.T) {
 	setupTestAllowedDirs(t)
 	res, _, err := organizePlan(context.Background(), nil, OrganizePlanInput{
@@ -274,7 +278,7 @@ func TestApply_OutOfAllowedDirs(t *testing.T) {
 	}
 }
 
-// TestApplyPolicy_Corrupt 验证 applyPolicy 在 corrupt.toml 下 fail-closed。
+// TestApplyPolicy_Corrupt verifies applyPolicy fails closed under corrupt.toml.
 func TestApplyPolicy_Corrupt(t *testing.T) {
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join("testdata", "corrupt.toml"))
 	if err := applyPolicy(); err == nil {
@@ -282,7 +286,7 @@ func TestApplyPolicy_Corrupt(t *testing.T) {
 	}
 }
 
-// TestApplyPolicy_Missing 验证 applyPolicy 在指向不存在路径时 fail-closed。
+// TestApplyPolicy_Missing verifies applyPolicy fails closed when pointed at a nonexistent path.
 func TestApplyPolicy_Missing(t *testing.T) {
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join(t.TempDir(), "no-such-policy.toml"))
 	if err := applyPolicy(); err == nil {

@@ -1,11 +1,13 @@
-// Command daedalus-pkg 是软件包能力 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-pkg is the package capability MCP server (stdio JSON-RPC, read-only).
 //
-// 行为规格源:pkg_server.py。提供 2 个工具(dnf_query / dnf_list_installed),
-// 全部为只读查询,绝不暴露安装/更新/删除等变更操作。
+// Behavior spec source: pkg_server.py. It exposes 2 tools (dnf_query /
+// dnf_list_installed), all read-only queries that never expose install/update/
+// remove mutations.
 //
-// 工具名、参数名(name/pattern)、required 列表、pattern 默认值 "*" 与描述文本
-// 均与 py 版逐字一致;命令执行与包名校验逻辑在 internal/pkgquery,错误文案逐字对齐
-// pkg_server.py。
+// Tool names, parameter names (name/pattern), required lists, the pattern
+// default "*" and description text all match the py version verbatim; command
+// execution and package-name validation live in internal/pkgquery, and error
+// texts align verbatim with pkg_server.py.
 package main
 
 import (
@@ -30,10 +32,11 @@ import (
 
 const serverName = "daedalus-pkg"
 
-// recordAudit 追加一条哈希链审计条目(只读工具,尽力而为)。本插件未接入
-// policy.toml,故不传 LogPath,由 LogAudit 回退 DefaultLogPath()
-// (DAEDALUS_AUDIT_LOG_PATH 环境变量 > /var/log/daedalus/audit.jsonl),
-// 与 daedalus-shell 的解析链一致。失败只留一行 stderr 警告。
+// recordAudit appends one hash-chain audit entry (read-only tool, best effort).
+// This plugin is not wired to policy.toml, so it passes no LogPath and LogAudit
+// falls back to DefaultLogPath() (DAEDALUS_AUDIT_LOG_PATH env >
+// /var/log/daedalus/audit.jsonl), matching daedalus-shell's resolution chain.
+// Failure only leaves one stderr warning line.
 func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	if cause != nil {
 		args["error"] = shortErrText(cause)
@@ -56,8 +59,10 @@ func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	}
 }
 
-// classifyPkgError 区分 denied 与 error:pkgquery 对包名/模式的两条校验文案
-// 属验证拒绝,其余(rpm/dnf 无法启动等)属处理器内部故障。文案为 SDK 固定串。
+// classifyPkgError distinguishes denied from error: pkgquery's two validation
+// messages for package name/pattern are validation denials, everything else
+// (rpm/dnf failing to start, etc.) is a handler internal failure. The texts are
+// fixed SDK strings.
 func classifyPkgError(err error) string {
 	msg := err.Error()
 	if strings.HasPrefix(msg, "Package name/pattern cannot be empty.") ||
@@ -67,7 +72,7 @@ func classifyPkgError(err error) string {
 	return "error"
 }
 
-// shortErrText 截取错误消息,防超长命令输出灌进哈希载荷。
+// shortErrText truncates error text so overlong command output cannot flood the hash payload.
 func shortErrText(err error) string {
 	const maxRunes = 200
 	r := []rune(err.Error())
@@ -77,14 +82,15 @@ func shortErrText(err error) string {
 	return string(r)
 }
 
-// dnfQueryIn 对应 py 的 dnf_query(name: str)(必填)。
+// dnfQueryIn matches py dnf_query(name: str) (required).
 type dnfQueryIn struct {
 	Name string `json:"name"`
 }
 
-// dnfListInstalledIn 对应 py 的 dnf_list_installed(pattern: str = "*")。
-// Pattern 用 *string 区分"客户端未提供"(nil → 应用默认值 "*")与
-// "显式传空串"(必须走 py 的空名拒绝路径),两者语义不可混淆。
+// dnfListInstalledIn matches py dnf_list_installed(pattern: str = "*").
+// Pattern uses *string to distinguish "client omitted" (nil → apply default
+// "*") from "explicit empty string" (must take py's empty-name denial path);
+// the two semantics must not be confused.
 type dnfListInstalledIn struct {
 	Pattern *string `json:"pattern"`
 }
@@ -92,8 +98,8 @@ type dnfListInstalledIn struct {
 func main() {
 	server := newServer(pkgquery.NewService(nil))
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors from Run go to stderr so
+	// the stdout JSON-RPC stream stays intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -103,9 +109,11 @@ func main() {
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes normal termination: stdin client disconnect
+// (context.Canceled / EOF) and the SDK's internal
+// jsonrpc2.ErrServerClosing ("server is closing: ..."). ErrServerClosing lives
+// in an internal package and cannot be matched with errors.Is, so it is
+// classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -113,25 +121,27 @@ func isCleanShutdown(err error) bool {
 	return strings.HasPrefix(err.Error(), "server is closing")
 }
 
-// newServer 构造并注册全部 2 个工具。输入 schema 手写而非从 Go 结构体推断,
-// 以便逐字复刻 FastMCP 生成的参数描述与 pattern 的 default "*"。
+// newServer constructs and registers all 2 tools. Input schemas are hand-written
+// rather than inferred from Go structs so they replicate FastMCP's generated
+// parameter descriptions and the pattern default "*" verbatim.
 func newServer(svc *pkgquery.Service) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk v1.7.0 的 DestructiveHint 为 *bool 且 SDK 未导出取址助手,
-	// 按实证形态用局部变量取址(只读工具必然非破坏性)。
+	// In go-sdk v1.7.0 DestructiveHint is *bool and the SDK exports no address-of
+	// helper, so locals are used for the addresses (read-only tools are
+	// necessarily non-destructive).
 	nonDestructive := false
 	annotations := &mcp.ToolAnnotations{
-		ReadOnlyHint:    true, // 两工具皆只读查询
+		ReadOnlyHint:    true, // both tools are read-only queries
 		DestructiveHint: &nonDestructive,
 		IdempotentHint:  true,
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "dnf_query", // 与 py 函数名完全一致
+		Name:        "dnf_query", // matches the py function name exactly
 		Description: "查询给定软件包名称的软件包信息（只读）。\n\n使用 `rpm -q --info <name>` 查询软件包详细信息，\n如果未在本地安装，则回退到 `dnf repoquery --info <name>`。\n\n参数：\n    name: 要查询的软件包名称（例如 'python3', 'bash'）。\n\n返回：\n    软件包信息字符串或错误消息。",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -144,17 +154,19 @@ func newServer(svc *pkgquery.Service) *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in dnfQueryIn) (*mcp.CallToolResult, any, error) {
 		out, err := svc.DnfQuery(ctx, in.Name)
 		if err != nil {
-			// 校验失败对应 py 的 ValueError;FastMCP 把未捕获异常转为 isError 结果。
+			// Validation failures correspond to py ValueError; FastMCP turns
+			// uncaught exceptions into an isError result.
 			recordAudit("dnf_query", classifyPkgError(err), map[string]any{"name": in.Name}, err)
 			return raisedError("dnf_query", err), nil, nil
 		}
 		recordAudit("dnf_query", "success", map[string]any{"name": in.Name}, nil)
-		// py 版返回 str → FastMCP 原样作为文本内容(不做 JSON 包装)。
+		// The py version returns str → FastMCP exposes it as text content as-is
+		// (no JSON wrapping).
 		return textResult(out), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "dnf_list_installed", // 与 py 函数名完全一致
+		Name:        "dnf_list_installed", // matches the py function name exactly
 		Description: "列出匹配模式的已安装软件包（只读）。\n\n使用 `rpm -qa <pattern>` 查询已安装的软件包。\n\n参数：\n    pattern: 用于匹配已安装软件包的模式（默认：'*'）。\n\n返回：\n    匹配的已安装软件包名称/版本列表。",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -162,7 +174,7 @@ func newServer(svc *pkgquery.Service) *mcp.Server {
 				"pattern": {
 					Type:        "string",
 					Description: "用于匹配已安装软件包的模式（默认：'*'）。",
-					Default:     json.RawMessage(`"*"`), // py 默认参数 pattern="*"
+					Default:     json.RawMessage(`"*"`), // py default argument pattern="*"
 				},
 			},
 		},
@@ -179,7 +191,8 @@ func newServer(svc *pkgquery.Service) *mcp.Server {
 			return raisedError("dnf_list_installed", err), nil, nil
 		}
 		recordAudit("dnf_list_installed", "success", args, nil)
-		// py 版返回 list[str] → FastMCP 以 JSON 文本(indent=2)呈现。
+		// The py version returns list[str] → FastMCP renders it as JSON text
+		// (indent=2).
 		return jsonResult(lines), nil, nil
 	})
 
@@ -192,8 +205,9 @@ func textResult(text string) *mcp.CallToolResult {
 	}
 }
 
-// jsonResult 对应 Python FastMCP 的 json.dumps(..., ensure_ascii=False,
-// indent=2);Go 端用 SetEscapeHTML(false) + SetIndent("  ") 等价实现。
+// jsonResult mirrors Python FastMCP's json.dumps(..., ensure_ascii=False,
+// indent=2); Go implements it equivalently with SetEscapeHTML(false) +
+// SetIndent("  ").
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -202,12 +216,14 @@ func jsonResult(v any) *mcp.CallToolResult {
 	if err := enc.Encode(v); err != nil {
 		return raisedError("jsonResult", err)
 	}
-	// Encoder.Encode 追加换行,py json.dumps 不带,尾部去除。
+	// Encoder.Encode appends a newline that py json.dumps does not have; trim it
+	// at the end.
 	return textResult(strings.TrimSuffix(buf.String(), "\n"))
 }
 
-// raisedError 对应 py 未捕获 ValueError 经 FastMCP 转换后的工具错误结果:
-// isError=true,文本为 "Error executing tool <name>: <异常消息>"。
+// raisedError mirrors the tool error result FastMCP produces for an uncaught
+// py ValueError: isError=true, text is
+// "Error executing tool <name>: <exception message>".
 func raisedError(tool string, err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error executing tool %s: %v", tool, err)}},

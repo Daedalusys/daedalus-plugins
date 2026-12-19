@@ -1,9 +1,10 @@
-// Package classify 按扩展名 + MIME 头把文件归入固定 category 集合。
+// Package classify assigns files to a fixed category set by extension + MIME type.
 //
-// 数据来源: rules.json(//go:embed 注入构建期)。Type 优先用扩展名查表,
-// 命中失败时用 mime.TypeByExtension 做兜底命中(只识别 image/ video/ audio
-// 三大媒体类,其它一律 "other")。两条路径都失败 → "other",这是 daemon 决策
-// 的兜底面,不是错误。
+// Data source: rules.json (injected at build time via //go:embed). Type looks up
+// the extension table first; on a miss, mime.TypeByExtension is the fallback
+// (recognizing only the three media classes image/ video/ audio; everything
+// else is "other"). If both paths fail → "other", which is the daemon's
+// decision fallback, not an error.
 package classify
 
 import (
@@ -18,8 +19,9 @@ import (
 //go:embed rules.json
 var rulesJSON []byte
 
-// indexInit 把 rules.json 解码为 ext → category 倒排索引,初始化只跑一次。
-// 解码失败时直接 panic: 这是构建期注入的合法 JSON,失败只能是构建被破坏。
+// indexOnce decodes rules.json into the ext → category inverted index,
+// initializing once. On decode failure it panics directly: this is valid JSON
+// injected at build time, so failure can only mean a broken build.
 var (
 	indexOnce sync.Once
 	index     map[string]string
@@ -45,8 +47,9 @@ func buildIndex() {
 	index = idx
 }
 
-// Type 返回 path 的 category;无扩展名或未知扩展名 → "other",nil。
-// 任何 category 解析都走这张索引,不在调用点旁路判断(避免语义漂移)。
+// Type returns the category of path; missing or unknown extension → "other",
+// nil. Every category resolution goes through this index; call sites do not
+// branch around it (avoids semantic drift).
 func Type(path string) (string, error) {
 	indexOnce.Do(buildIndex)
 	if indexErr != nil {
@@ -65,9 +68,10 @@ func Type(path string) (string, error) {
 	return "other", nil
 }
 
-// categoryFromMIME 用系统 mime 表补判:仅在扩展名查表未命中时启用,只信任
-// 顶级类型是 image/ video/ audio 的命中(application/ 等不归类,避免把
-// 未知扩展名误判为 archives / documents)。
+// categoryFromMIME supplements with the system mime table: used only when the
+// extension table misses, and only trusts hits whose top-level type is
+// image/ video/ audio (application/ etc. are not classified, avoiding
+// misclassifying unknown extensions as archives / documents).
 func categoryFromMIME(ext string) string {
 	mt := mime.TypeByExtension("." + ext)
 	if mt == "" {

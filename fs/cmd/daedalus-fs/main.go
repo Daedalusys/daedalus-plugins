@@ -1,16 +1,19 @@
-// Command daedalus-fs 是文件系统能力 MCP 服务器(stdio JSON-RPC)。
+// Command daedalus-fs is the filesystem capability MCP server (stdio JSON-RPC).
 //
-// 行为规格源:fs_server.ts(生产实现)。提供 4 个工具(read_file / write_file /
-// list_dir / move_file),所有路径经由 internal/pathguard 白名单校验(默认
-// /home、/var/log、/tmp);Go 无运行时权限标志,安全边界全部 in-code 强制。
-// 白名单启动时从 shared/policy.toml 读取注入:缺失或损坏一律 fail-closed 拒启
-// (回退 Default 需 DAEDALUS_POLICY_MODE=development 显式 opt-in)。
+// Behavior spec source: fs_server.ts (production implementation). It exposes 4
+// tools (read_file / write_file / list_dir / move_file); every path passes the
+// pathguard allowlist check (defaults: /home, /var/log, /tmp). Go has no
+// runtime permission flag, so the security boundary is enforced entirely
+// in-code. At startup the allowlist is loaded from shared/policy.toml and
+// injected: missing or corrupt policy fails closed and refuses to start
+// (falling back to Default requires explicit DAEDALUS_POLICY_MODE=development).
 //
-// 工具描述、参数名(path/content/src/dst)、required 列表与 ToolAnnotations 与
-// fs_server.ts 逐字一致;错误结果对应其 handleJsonRpcMessage 的 catch 分支:
-// isError=true 且文本以 "Error: " 开头。manifest 的 resources 声明字段 schema
-// 单一事实源见 daedalus/core/internal/objectmodel/objectmodel.go
-// (JSON 清单不能携带注释,故引用住本文件头)。
+// Tool descriptions, parameter names (path/content/src/dst), required lists
+// and ToolAnnotations match fs_server.ts verbatim; error results match the
+// catch branch of its handleJsonRpcMessage: isError=true and text starts with
+// "Error: ". The single source of truth for the manifest resources field
+// schema is daedalus/core/internal/objectmodel/objectmodel.go (JSON manifests
+// cannot carry comments, so the reference lives in this file header).
 package main
 
 import (
@@ -34,11 +37,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/version"
 )
 
-// serverName 与 fs_server.ts 的 serverInfo.name 一致。
+// serverName matches serverInfo.name in fs_server.ts.
 const serverName = "daedalus-fs"
 
-// 工具输入类型:字段名/required 与 fs_server.ts MCP_TOOLS 的 inputSchema 一致;
-// jsonschema 标签即参数描述。
+// Tool input types: field names and required lists match fs_server.ts
+// MCP_TOOLS inputSchema; jsonschema tags are the parameter descriptions.
 type (
 	readFileIn struct {
 		Path string `json:"path" jsonschema:"Absolute path to the file to read."`
@@ -57,9 +60,10 @@ type (
 )
 
 func main() {
-	// 单一事实源:启动时读 shared/policy.toml 并注入
-	// pathguard。文件整体缺失或存在但损坏/字段缺失一律 fail-closed → 拒绝启动
-	// (仅 DAEDALUS_POLICY_MODE=development 显式 opt-in 才回退 Default())。
+	// Single source of truth: shared/policy.toml is read at startup and injected
+	// into pathguard. A missing file, or one that is corrupt or missing fields,
+	// fails closed and refuses to start (only explicit
+	// DAEDALUS_POLICY_MODE=development opts into Default()).
 	if err := applyPolicy(); err != nil {
 		fmt.Fprintf(os.Stderr, "%s server error: %v\n", serverName, err)
 		os.Exit(1)
@@ -67,8 +71,8 @@ func main() {
 
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整(与 fs_server.ts 一致)。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors from Run go to stderr so
+	// the stdout JSON-RPC stream stays intact (matching fs_server.ts).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -78,15 +82,17 @@ func main() {
 	}
 }
 
-// policyMaxReadBytes 是启动期 applyPolicy 捕获的策略 [fs].max_read_bytes,
-// read_file 单次返回的正文上限。生产路径必然经 applyPolicy 且策略校验要求 >0;
-// 0 只出现在未加载策略的单元测试里,此时退回整读语义(见 readCapped)。
+// policyMaxReadBytes holds [fs].max_read_bytes captured by applyPolicy at
+// startup, the per-read body limit for read_file. Production always goes
+// through applyPolicy and policy validation requires >0; 0 appears only in unit
+// tests that never loaded a policy, where readCapped falls back to reading whole.
 var policyMaxReadBytes int64
 
-// applyPolicy 加载策略(缺失默认 fail-closed,development opt-in 才回退
-// Default)并把 [fs].allowed_dirs 注入 pathguard 包级白名单、把
-// [fs].max_read_bytes 注入读取上限。与测试共用同一入口:测试经
-// DAEDALUS_POLICY_PATH 环境变量指向 testdata 后调用本函数即可演练白名单跟随。
+// applyPolicy loads policy (missing defaults to fail-closed; only development
+// opt-in falls back to Default), injects [fs].allowed_dirs into pathguard's
+// package-level allowlist and [fs].max_read_bytes into the read cap. Shared
+// with tests through the same entry point: a test sets DAEDALUS_POLICY_PATH to
+// testdata and calls this function to exercise allowlist following.
 func applyPolicy() error {
 	p, err := policy.LoadOrDefault()
 	if err != nil {
@@ -98,10 +104,12 @@ func applyPolicy() error {
 	return nil
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。ts 版
-// runServer 在 stdin EOF 时正常退出循环(退出码 0),Go 侧据此对齐;
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes normal termination: the stdin client disconnecting
+// (context.Canceled / EOF) and the SDK's internal jsonrpc2.ErrServerClosing
+// ("server is closing: ..."). The TS runServer exits its loop normally (code 0)
+// on stdin EOF and the Go side aligns with it; ErrServerClosing lives in an
+// internal package and cannot be matched with errors.Is, so it is classified by
+// message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -115,8 +123,8 @@ func newServer() *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk v1.7.0 的 DestructiveHint/OpenWorldHint 为 *bool 且 SDK 未导出
-	// 取址助手,按实证形态用局部变量取址。
+	// In go-sdk v1.7.0 DestructiveHint/OpenWorldHint are *bool and the SDK
+	// exports no address-of helper, so locals are used for the addresses.
 	nonDestructive := false
 	destructive := true
 	closedWorld := false
@@ -168,8 +176,9 @@ func newServer() *mcp.Server {
 	return server
 }
 
-// handleReadFile 移植 fs_server.ts 的 readFileTool。读型工具审计尽力而为:
-// 失败仅留 stderr 线索,不改变工具结果。
+// handleReadFile ports readFileTool from fs_server.ts. Audit for read-only
+// tools is best effort: failure only leaves a stderr clue and never changes the
+// tool result.
 func handleReadFile(_ context.Context, _ *mcp.CallToolRequest, in readFileIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := readFileResult(in)
 	_ = recordAudit("read_file", outcome, map[string]any{"path": in.Path}, cause)
@@ -194,22 +203,26 @@ func readFileResult(in readFileIn) (*mcp.CallToolResult, string, error) {
 		return toolError(err), "error", err
 	}
 	if truncated {
-		// 截断头是机器可解析的一行,调用方据此判断"拿到的不是全文";
-		// 未截断路径不加任何标记,保持与改动前逐字相同。
+		// The truncation header is one machine-parseable line so callers can tell
+		// they did not get the full text; the untruncated path adds no marker and
+		// stays byte-identical to before.
 		header := fmt.Sprintf("daedalus: truncated=true total_bytes=%d read_bytes=%d\n", info.Size(), len(data))
 		return textResult(header + string(data)), "success", nil
 	}
 	return textResult(string(data)), "success", nil
 }
 
-// readCapped 至多读 policyMaxReadBytes 字节,并按文件总大小判断是否截断。
+// readCapped reads at most policyMaxReadBytes bytes and decides truncation from
+// the total file size.
 //
-// 不整读的理由:超大文件整读会把插件进程的内存按文件大小放大,而 MCP 回包
-// 终究要序列化进内存。截断判定用 Stat 的 Size 而非"是否读满缓冲区",因为
-// 恰好等于上限的文件不算截断。
+// Why not read the whole file: doing so would scale the plugin process's memory
+// with file size, and the MCP reply is serialized into memory anyway.
+// Truncation is decided from Stat's Size rather than "the buffer got full",
+// because a file exactly equal to the limit is not truncated.
 //
-// 策略未注入(<=0)时退回整读:此时非生产路径,且不给上限会让"策略忘了加载"
-// 静默变成"读全文",故只在单测场景出现。
+// With no policy injected (<=0) it reads whole: this is not a production path,
+// and an absent cap would silently turn "policy forgot to load" into "read the
+// whole file", so it only happens in unit tests.
 func readCapped(safePath string, size int64) (data []byte, truncated bool, err error) {
 	if policyMaxReadBytes <= 0 {
 		data, err = os.ReadFile(safePath)
@@ -217,30 +230,34 @@ func readCapped(safePath string, size int64) (data []byte, truncated bool, err e
 	}
 	readLen := policyMaxReadBytes
 	if size >= 0 && size < readLen {
-		// 文件确定小于上限:按实际大小开缓冲,避免为小文件分配整块上限。
+		// The file is known to be smaller than the limit: size the buffer to the
+		// actual file to avoid allocating the full cap for a small file.
 		readLen = size
 	}
 	f, err := os.Open(safePath)
 	if err != nil {
 		return nil, false, err
 	}
-	defer f.Close() // 只读句柄,关闭失败不影响已读到的内容。
+	defer f.Close() // read-only handle; a close failure cannot affect bytes already read
 
 	buf := make([]byte, readLen)
 	n, err := io.ReadFull(f, buf)
 	switch {
 	case err == nil:
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		// 文件在 Stat 之后变短,或缓冲恰为上限而文件更小:读出多少算多少。
+		// The file shrank after Stat, or the buffer is exactly the limit and the file
+		// is smaller: take whatever was read.
 	default:
 		return nil, false, err
 	}
 	return buf[:n], size > int64(n), nil
 }
 
-// handleWriteFile 移植 fs_server.ts 的 writeFileTool。变更型工具 fail-closed:
-// 审计未落链时操作效果未经合规确证,返回错误结果并明示禁止盲目重试。
-// args 只记 path 与字节数,文件内容一律不进链。
+// handleWriteFile ports writeFileTool from fs_server.ts. Mutating tools fail
+// closed: when audit evidence never reaches the chain the operation's effect
+// cannot be proven to compliance, so it returns an error result and explicitly
+// forbids blind retry. args records only path and byte count; file contents
+// never enter the chain.
 func handleWriteFile(_ context.Context, _ *mcp.CallToolRequest, in writeFileIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := writeFileResult(in)
 	if err := recordAudit("write_file", outcome, map[string]any{"path": in.Path, "bytes": len(in.Content)}, cause); err != nil {
@@ -249,8 +266,10 @@ func handleWriteFile(_ context.Context, _ *mcp.CallToolRequest, in writeFileIn) 
 	return res, nil, nil
 }
 
-// 写路径必须过二档:白名单可由策略放宽(运维自定义 policy),只靠一档会让被放宽
-// 的 /etc、/proc 直接暴露成可写面,二档是独立于白名单的最后一道。
+// Write paths must pass the second tier: the allowlist can be widened by policy
+// (operator-defined policy), so relying on the first tier alone would expose a
+// widened /etc or /proc as writable; the second tier is the last line independent
+// of the allowlist.
 func writeFileResult(in writeFileIn) (*mcp.CallToolResult, string, error) {
 	safePath, err := validateWriteTarget(in.Path)
 	if err != nil {
@@ -260,17 +279,19 @@ func writeFileResult(in writeFileIn) (*mcp.CallToolResult, string, error) {
 		e := fmt.Errorf("Target is a directory: %s", in.Path)
 		return toolError(e), "denied", e
 	}
-	// 自动创建父目录;已存在或创建失败均如 ts 一样静默(对应其空 catch)。
+	// Create parent directories automatically; existing or failed creation is
+	// silent like TS (its empty catch).
 	mkdirParent(safePath)
 	if err := os.WriteFile(safePath, []byte(in.Content), 0o644); err != nil {
 		return toolError(err), "error", err
 	}
-	// ts 的 content.length 是 UTF-16 码元数,Go 端显式复刻以保证消息逐字等价。
+	// TS content.length is the number of UTF-16 code units; Go replicates this
+	// explicitly so messages are byte-equivalent.
 	return textResult(fmt.Sprintf("Successfully wrote %d characters to %s", utf16Length(in.Content), in.Path)), "success", nil
 }
 
-// handleListDir 移植 fs_server.ts 的 listDirTool:
-// 目录项名排序后以 JSON 数组(indent=2)作为文本返回(ts 的 JSON.stringify)。
+// handleListDir ports listDirTool from fs_server.ts: directory entry names are
+// sorted and returned as a JSON array (indent=2) in text (TS JSON.stringify).
 func handleListDir(_ context.Context, _ *mcp.CallToolRequest, in listDirIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := listDirResult(in)
 	_ = recordAudit("list_dir", outcome, map[string]any{"path": in.Path}, cause)
@@ -306,8 +327,8 @@ func listDirResult(in listDirIn) (*mcp.CallToolResult, string, error) {
 	return textResult(string(encoded)), "success", nil
 }
 
-// handleMoveFile 移植 fs_server.ts 的 moveFileTool。变更型工具 fail-closed,
-// 语义同 handleWriteFile。
+// handleMoveFile ports moveFileTool from fs_server.ts. Mutating tools fail
+// closed, with the same semantics as handleWriteFile.
 func handleMoveFile(_ context.Context, _ *mcp.CallToolRequest, in moveFileIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := moveFileResult(in)
 	if err := recordAudit("move_file", outcome, map[string]any{"src": in.Src, "dst": in.Dst}, cause); err != nil {
@@ -316,8 +337,9 @@ func handleMoveFile(_ context.Context, _ *mcp.CallToolRequest, in moveFileIn) (*
 	return res, nil, nil
 }
 
-// 移动等于"读出 + 删除",源端同样是写语义:只守目标端会留下把 /etc/shadow 搬走的
-// 读取侧缺口,故两端都过二档。
+// Moving is "read + delete", so the source end is also write semantics:
+// guarding only the destination would leave a read-side gap that lets
+// /etc/shadow be moved away, so both ends pass the second tier.
 func moveFileResult(in moveFileIn) (*mcp.CallToolResult, string, error) {
 	safeSrc, err := pathguard.ValidateWritePath(in.Src)
 	if err != nil {
@@ -334,13 +356,18 @@ func moveFileResult(in moveFileIn) (*mcp.CallToolResult, string, error) {
 	return textResult(fmt.Sprintf("Successfully moved %s to %s", in.Src, in.Dst)), "success", nil
 }
 
-// validateWriteTarget 是 write_file / move_file 目标端的二档校验。
+// validateWriteTarget is the second-tier check on the destination end of
+// write_file / move_file.
 //
-// 目标可能是尚不存在的新文件(新建或改名),而二档强制完整 realpath、对不存在的
-// 路径一律拒绝;直接照搬会打挂"白名单内新建文件"这条主路径。故先经一档
-// ValidatePath 规范化并守住白名单,再对目标本身(存在时,符号链接随之一并解析)
-// 或它最深的已存在祖先走二档——判定的是真实落点,新建到敏感目录同样被拒。
-// 悬空符号链接的目标因此被拒:写必须知道最终落到哪个 inode。
+// The destination may be a new file that does not exist yet (create or rename),
+// and the second tier requires a full realpath and rejects nonexistent paths;
+// applying it directly would break the main path of creating a new file inside
+// the allowlist. So first normalize through the first-tier ValidatePath and
+// enforce the allowlist, then run the second tier on the destination itself
+// (when it exists, symlinks resolve with it) or on its deepest existing
+// ancestor — judging the real destination, so creating into a sensitive
+// directory is denied too. Dangling symlink targets are therefore denied: a
+// write must know which inode it lands on.
 func validateWriteTarget(pathStr string) (string, error) {
 	canonical, err := pathguard.ValidatePath(pathStr, false)
 	if err != nil {
@@ -363,8 +390,9 @@ func validateWriteTarget(pathStr string) (string, error) {
 	return canonical, nil
 }
 
-// mkdirParent 对应 ts 的 "取最后一个 '/' 之前的父目录并 mkdir -p、失败静默":
-// safePath 已经过 ValidatePath 规范化,必然以 '/' 开头且不是裸 "/"。
+// mkdirParent mirrors TS's "take the parent directory before the last '/' and
+// mkdir -p, ignoring failure": safePath has already been normalized by
+// ValidatePath, so it always starts with '/' and is not bare "/".
 func mkdirParent(safePath string) {
 	parentDir := safePath[:strings.LastIndex(safePath, "/")]
 	if parentDir != "" {
@@ -372,7 +400,7 @@ func mkdirParent(safePath string) {
 	}
 }
 
-// utf16Length 计算字符串的 UTF-16 码元数,等价于 JS 的 string.length。
+// utf16Length counts UTF-16 code units, equivalent to JS string.length.
 func utf16Length(s string) int {
 	return len(utf16.Encode([]rune(s)))
 }
@@ -383,8 +411,8 @@ func textResult(text string) *mcp.CallToolResult {
 	}
 }
 
-// toolError 对应 ts handleJsonRpcMessage 的 catch 分支:
-// isError=true,文本为 "Error: " + 错误消息。
+// toolError mirrors the catch branch of handleJsonRpcMessage in TS:
+// isError=true and text is "Error: " + error message.
 func toolError(err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: "Error: " + err.Error()}},

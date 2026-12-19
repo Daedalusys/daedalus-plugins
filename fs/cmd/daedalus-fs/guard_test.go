@@ -9,7 +9,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pathguard"
 )
 
-// withAllowed 临时替换白名单;写校验读的是包级 AllowedDirs。
+// withAllowed temporarily replaces the allowlist; write validation reads the package-level AllowedDirs.
 func withAllowed(t *testing.T, dirs ...string) {
 	t.Helper()
 	orig := append([]string(nil), pathguard.AllowedDirs...)
@@ -17,8 +17,8 @@ func withAllowed(t *testing.T, dirs ...string) {
 	t.Cleanup(func() { pathguard.WithAllowedDirs(orig) })
 }
 
-// 白名单放宽到含 /etc 后,写 /etc 下的敏感文件仍必须被拒 —— 且被拒语义是
-// "denied"(不是 error、不是静默成功)。
+// Even with /etc in the allowlist, writing sensitive files under /etc must
+// still be denied — with denied semantics (not error, not silent success).
 func TestWriteFile_DeniedBySecondTierGuard(t *testing.T) {
 	withAllowed(t, "/tmp", "/etc", "/proc")
 
@@ -37,7 +37,7 @@ func TestWriteFile_DeniedBySecondTierGuard(t *testing.T) {
 	}
 }
 
-// 正常目标不能被收紧:白名单内的普通文件仍须写成功。
+// Normal targets must not be tightened: ordinary files inside the allowlist still write successfully.
 func TestWriteFile_AllowsNormalTarget(t *testing.T) {
 	tmp := t.TempDir()
 	withAllowed(t, tmp)
@@ -52,7 +52,7 @@ func TestWriteFile_AllowsNormalTarget(t *testing.T) {
 	}
 }
 
-// move 的两端都要过二档:把敏感文件"移出"也是写语义(读出 + 删除)。
+// Both ends of move pass the second tier: moving a sensitive file out is also a write (read + delete).
 func TestMoveFile_DeniedWhenSrcIsSensitive(t *testing.T) {
 	tmp := t.TempDir()
 	withAllowed(t, tmp, "/etc")
@@ -66,7 +66,7 @@ func TestMoveFile_DeniedWhenSrcIsSensitive(t *testing.T) {
 	}
 }
 
-// move 的目标端同样要过二档。
+// The destination end of move must pass the second tier too.
 func TestMoveFile_DeniedWhenDstIsSensitive(t *testing.T) {
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "a.txt")
@@ -83,7 +83,7 @@ func TestMoveFile_DeniedWhenDstIsSensitive(t *testing.T) {
 	}
 }
 
-// 正常 move 仍须成功(防止收紧打坏主路径)。
+// A normal move must still succeed (guards against tightening breaking the main path).
 func TestMoveFile_AllowsNormalMove(t *testing.T) {
 	tmp := t.TempDir()
 	withAllowed(t, tmp)
@@ -100,9 +100,11 @@ func TestMoveFile_AllowsNormalMove(t *testing.T) {
 	}
 }
 
-// move 的源端必须真实存在:二档强制完整 realpath,不存在的源不再走到 rename
-// 的 ENONT 报错,而是被写成"写必须知道落点"的拒绝。这条契约变化有意为之,
-// 挡住"源端可能是指向白名单外的悬空链接"这类猜测。
+// The source of move must actually exist: the second tier requires a full
+// realpath, so a missing source no longer reaches rename's ENOENT error and is
+// instead reported as a "write must know its destination" denial. This
+// contract change is intentional: it rules out guesses
+// like "the source may be a dangling symlink pointing outside the allowlist".
 func TestMoveFile_SrcNonexistentReportsWriteDenied(t *testing.T) {
 	tmp := t.TempDir()
 	withAllowed(t, tmp)

@@ -1,9 +1,9 @@
-// main_test.go —— diskclean 的工具层单元测试。
+// main_test.go — unit tests for diskclean's tool layer.
 //
-// 镜像 dupe 的 testdata/policy.toml 复用策略 fixture,验证:
-//   - 3 个只读工具(disk_scan / disk_estimate / disk_explain)路径校验 + 输出形态;
-//   - 1 个写型工具(disk_clean)的 confirm_token + pathguard.ValidateWritePath 守门;
-//   - applyPolicy 在 corrupt 与 missing policy 下 fail-closed。
+// Reuses the dupe testdata/policy.toml policy fixture to verify:
+//   - 3 read-only tools (disk_scan / disk_estimate / disk_explain) path validation + output shape;
+//   - 1 mutating tool (disk_clean) confirm_token + pathguard.ValidateWritePath gate;
+//   - applyPolicy fails closed under corrupt and missing policy.
 package main
 
 import (
@@ -21,8 +21,8 @@ import (
 
 const testPolicy = "testdata/policy.toml"
 
-// setupTestAllowedDirs 把 pathguard 的 AllowedDirs 设为 testPolicy 的白名单,
-// 模拟 applyPolicy() 的运行时入口;测试结束自动恢复。
+// setupTestAllowedDirs sets pathguard's AllowedDirs to testPolicy's allowlist,
+// exercising the runtime entry of applyPolicy(); restored automatically at test end.
 func setupTestAllowedDirs(t *testing.T) {
 	t.Helper()
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join("testdata", "policy.toml"))
@@ -34,7 +34,7 @@ func setupTestAllowedDirs(t *testing.T) {
 	})
 }
 
-// mcpText 安全地从 MCP CallToolResult 提取文本(空结果返 "")。
+// mcpText safely extracts text from an MCP CallToolResult (empty result returns "").
 func mcpText(res *mcp.CallToolResult) string {
 	if res == nil || len(res.Content) == 0 {
 		return ""
@@ -45,8 +45,8 @@ func mcpText(res *mcp.CallToolResult) string {
 	return ""
 }
 
-// TestDiskScan_FindsFilesUnderTmp 验证 disk_scan 在 tmpdir 下能列出文件
-// (tmpdir 路径在白名单 /tmp 下,但 classifyPath 会归 user_cache)。
+// TestDiskScan_FindsFilesUnderTmp verifies disk_scan lists files under tmpdir
+// (the tmpdir path is under allowlist /tmp, but classifyPath assigns user_cache).
 func TestDiskScan_FindsFilesUnderTmp(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
@@ -72,7 +72,7 @@ func TestDiskScan_FindsFilesUnderTmp(t *testing.T) {
 	}
 }
 
-// TestDiskScan_PathGuardRejects 验证不在白名单的路径被 pathguard 拒绝。
+// TestDiskScan_PathGuardRejects verifies paths outside the allowlist are rejected by pathguard.
 func TestDiskScan_PathGuardRejects(t *testing.T) {
 	setupTestAllowedDirs(t)
 	res, _, err := diskScan(context.Background(), nil, DiskScanInput{
@@ -86,9 +86,10 @@ func TestDiskScan_PathGuardRejects(t *testing.T) {
 	}
 }
 
-// TestDiskExplain_TmpPathClassifies 验证 disk_explain 对 /tmp 下路径返回
-// category=user_cache 且 what/risk_reason/what_if_deleted 非空(/tmp 是
-// testdata fixture 的唯一 allowlist 目录,确保跨环境可跑)。
+// TestDiskExplain_TmpPathClassifies verifies disk_explain returns
+// category=user_cache for a path under /tmp with non-empty
+// what/risk_reason/what_if_deleted (/tmp is the only allowlist directory in the
+// testdata fixture, keeping the test portable).
 func TestDiskExplain_TmpPathClassifies(t *testing.T) {
 	setupTestAllowedDirs(t)
 	res, _, err := diskExplain(context.Background(), nil, DiskExplainInput{Path: "/tmp"})
@@ -107,13 +108,14 @@ func TestDiskExplain_TmpPathClassifies(t *testing.T) {
 	}
 }
 
-// TestDiskClean_RequiresValidToken 验证 disk_clean 在缺 token / 伪造 token 时
-// 被 confirmation.VerifyConfirmToken 拒绝并返 IsError 结果。
+// TestDiskClean_RequiresValidToken verifies disk_clean is rejected by
+// confirmation.VerifyConfirmToken and returns an IsError result when the token
+// is missing or forged.
 func TestDiskClean_RequiresValidToken(t *testing.T) {
 	setupTestAllowedDirs(t)
 	ctx := context.Background()
 
-	// 缺 plan_id + token。
+	// Missing plan_id + token.
 	res, _, err := diskClean(ctx, nil, DiskCleanInput{Paths: []string{"/tmp/x"}})
 	if err != nil {
 		t.Fatalf("diskClean 返 Go err: %v", err)
@@ -122,7 +124,7 @@ func TestDiskClean_RequiresValidToken(t *testing.T) {
 		t.Fatal("diskClean 应在缺 token 时返 IsError")
 	}
 
-	// 伪造 token。
+	// Forged token.
 	res, _, err = diskClean(ctx, nil, DiskCleanInput{
 		PlanID:       "plan-forged",
 		ConfirmToken: "deadbeef-not-issued",
@@ -139,8 +141,9 @@ func TestDiskClean_RequiresValidToken(t *testing.T) {
 	}
 }
 
-// TestDiskClean_ValidatesTokenButRejectsWritePath 验证 confirm_token 通过后,
-// 写二档(pathguard.ValidateWritePath)拒绝 /etc/shadow → IsError。
+// TestDiskClean_ValidatesTokenButRejectsWritePath verifies that after
+// confirm_token passes, the write second tier (pathguard.ValidateWritePath)
+// rejects /etc/shadow → IsError.
 func TestDiskClean_ValidatesTokenButRejectsWritePath(t *testing.T) {
 	setupTestAllowedDirs(t)
 	ctx := context.Background()
@@ -164,8 +167,9 @@ func TestDiskClean_ValidatesTokenButRejectsWritePath(t *testing.T) {
 	}
 }
 
-// TestDiskClean_NonexistentTarget 验证写二档对不存在的目标拒绝(强制完整
-// realpath:目标不存在 → EvalSymlinks 失败 → 拒绝)。
+// TestDiskClean_NonexistentTarget verifies the write second tier rejects a
+// nonexistent target (full realpath required: missing target → EvalSymlinks
+// fails → denied).
 func TestDiskClean_NonexistentTarget(t *testing.T) {
 	setupTestAllowedDirs(t)
 	ctx := context.Background()
@@ -186,7 +190,7 @@ func TestDiskClean_NonexistentTarget(t *testing.T) {
 	}
 }
 
-// TestApplyPolicy_Corrupt 验证 applyPolicy 在 corrupt.toml 下 fail-closed。
+// TestApplyPolicy_Corrupt verifies applyPolicy fails closed under corrupt.toml.
 func TestApplyPolicy_Corrupt(t *testing.T) {
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join("testdata", "corrupt.toml"))
 	err := applyPolicy()
@@ -195,7 +199,7 @@ func TestApplyPolicy_Corrupt(t *testing.T) {
 	}
 }
 
-// TestApplyPolicy_Missing 验证 applyPolicy 在显式指向不存在路径时 fail-closed。
+// TestApplyPolicy_Missing verifies applyPolicy fails closed when explicitly pointed at a nonexistent path.
 func TestApplyPolicy_Missing(t *testing.T) {
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join(t.TempDir(), "no-such-policy.toml"))
 	err := applyPolicy()
@@ -204,8 +208,8 @@ func TestApplyPolicy_Missing(t *testing.T) {
 	}
 }
 
-// TestDiskScan_RespectsCategoriesFilter 验证 categories 过滤生效:仅传入
-// journal 时,非 journal 类别的条目被排除。
+// TestDiskScan_RespectsCategoriesFilter verifies categories filtering works:
+// passing only journal excludes non-journal entries.
 func TestDiskScan_RespectsCategoriesFilter(t *testing.T) {
 	setupTestAllowedDirs(t)
 	tmp := t.TempDir()
