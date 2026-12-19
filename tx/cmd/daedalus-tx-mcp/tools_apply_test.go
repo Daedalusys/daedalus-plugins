@@ -1,10 +1,10 @@
 package main
 
-// tools_apply_test.go —— tx_apply 的三档落地:自主执行、条子消费、待办+批准。
+// tools_apply_test.go — tier landing of tx_apply: autonomous execution, grant consumption, pending + approval.
 //
-// 夹具一律用环境变量把条子/待办/批准/用量/审计落点指到临时目录,并把 txBinary
-// 换成假 CLI:真 CLI 会真的动 systemctl,而这里要钉的是"谁被允许做什么"。
-// 条子校验的每一条拒绝都必须能单独变红 —— 所以每个用例只破坏一个前提。
+// Fixtures always use env vars to point grant/pending/approval/usage/audit locations at temp dirs, and swap txBinary
+// for a fake CLI: a real CLI would actually touch systemctl, while this pins down "who is allowed to do what".
+// Every grant-validation rejection must be able to turn red on its own — so each test breaks one premise only.
 
 import (
 	"context"
@@ -24,7 +24,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// auto 档必须真的走 begin/propose/apply 三步,propose 的步骤 args 是两键锁定 schema。
+// The auto tier must genuinely walk begin/propose/apply; propose's step args use the two-key locked schema.
 func TestTxApplyAutoTierApplies(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
 
@@ -48,7 +48,7 @@ func TestTxApplyAutoTierApplies(t *testing.T) {
 	if got, want := subcommands(calls), []string{"service-observe", "begin", "propose", "apply"}; !equalStrings(got, want) {
 		t.Fatalf("调用序列 = %v, 期望 %v", got, want)
 	}
-	// propose <tx-id> service.set <args-json>:args 只能是 name + desired_state 两键。
+	// propose <tx-id> service.set <args-json>: args may only be the two keys name + desired_state.
 	fields := strings.Fields(calls[2])
 	if len(fields) != 4 || fields[1] != "0123456789abcdef" || fields[2] != "service.set" {
 		t.Fatalf("propose 调用形态不对: %q", calls[2])
@@ -76,7 +76,7 @@ func TestTxApplyAutoTierApplies(t *testing.T) {
 	}
 }
 
-// 第二档没条子:拒绝且必须给出 required_scope,并且绝不调用 apply。
+// Tier 2 without a grant: reject and provide required_scope, and never call apply.
 func TestTxApplyConfirmTierWithoutGrantIsRejected(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 
@@ -103,7 +103,7 @@ func TestTxApplyConfirmTierWithoutGrantIsRejected(t *testing.T) {
 	}
 }
 
-// 第二档有匹配条子:执行,审计带 grant_id,用量记账落盘,且条子明文不进审计。
+// Tier 2 with a matching grant: execute, audit carries grant_id, usage recorded to disk, and grant plaintext never enters audit.
 func TestTxApplyConfirmTierWithGrantApplies(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-aaaaaaaa", "systemd:user:restart:demo.service", 2, 30*time.Minute)
@@ -147,15 +147,15 @@ func TestTxApplyConfirmTierWithGrantApplies(t *testing.T) {
 	}
 }
 
-// 伪造条子:JSON 里自称 root,但文件属主是普通用户且不在签发者名单 ⇒ 拒绝。
-// 这条用例在 root 下没有意义(root 恒可签),故显式跳过。
+// Forged grant: JSON claims root, but the file owner is a normal user not in the issuer allowlist ⇒ reject.
+// This test is meaningless under root (root can always sign), so skip it explicitly.
 func TestTxApplyRejectsForgedGrant(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 恒可签, 伪造签发者身份无从构造")
 	}
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-bbbbbbbb", "systemd:user:restart:demo.service", 1, 30*time.Minute)
-	g.IssuedBy = "root" // 篡改自报身份,消费侧不认
+	g.IssuedBy = "root" // Tamper with the self-reported identity; the consuming side does not trust it
 	writeGrantFile(t, f.grantsDir, g)
 
 	_, rej := txApply(defaultConfig(), applyIn{
@@ -170,8 +170,8 @@ func TestTxApplyRejectsForgedGrant(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 伪造条子:签发者手写一份超出自己授权的条子(范围或时长越界)⇒ 消费侧拒。
-// 这条用例证明"签发时的校验"不是必要条件:消费侧会重判一遍。
+// Forged grant: the issuer hand-writes a grant exceeding its own authorization (scope or TTL out of bounds) ⇒ consuming side rejects.
+// This test proves "validation at issuance time" is not sufficient: the consuming side re-evaluates everything.
 func TestTxApplyRejectsGrantBeyondSignerAuthority(t *testing.T) {
 	t.Run("beyond max_scope", func(t *testing.T) {
 		f := newApplyFixture(t, obsEnabledRunning)
@@ -224,11 +224,11 @@ func TestTxApplyRejectsGrantBeyondSignerAuthority(t *testing.T) {
 	})
 }
 
-// 条子文件名与文件内 id 不一致:两份事实源对不上,不能挑一份信。
+// Grant filename and content id differ: the two sources of truth disagree, do not trust either.
 func TestTxApplyRejectsGrantWithMismatchedFileID(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-88888888", "systemd:user:restart:demo.service", 1, 30*time.Minute)
-	// 故意用另一个文件名落盘,内容里的 id 仍是 g.ID。
+	// Deliberately write under another filename while the id in content stays g.ID.
 	data, err := json.Marshal(g)
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +247,7 @@ func TestTxApplyRejectsGrantWithMismatchedFileID(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 过期条子:独立可区分的理由,不与"用尽/作用域不符/被撤销"混为一谈。
+// Expired grant: an independently distinguishable reason, not confused with "exhausted / scope mismatch / revoked".
 func TestTxApplyRejectsExpiredGrant(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-cccccccc", "systemd:user:restart:demo.service", 1, -30*time.Minute)
@@ -262,7 +262,7 @@ func TestTxApplyRejectsExpiredGrant(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 用尽条子:用量记账里已经有 max_uses 次消费 ⇒ 拒绝,且不写新的记账。
+// Exhausted grant: the usage ledger already has max_uses consumptions ⇒ reject, and write no new record.
 func TestTxApplyRejectsExhaustedGrant(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-dddddddd", "systemd:user:restart:demo.service", 1, 30*time.Minute)
@@ -285,7 +285,7 @@ func TestTxApplyRejectsExhaustedGrant(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 作用域不符:条子签的是 restart,本次动作是 stop ⇒ 拒绝,理由里必须出现"作用域"。
+// Scope mismatch: the grant was signed for restart while this action is stop ⇒ reject, and the reason must mention "scope".
 func TestTxApplyRejectsScopeMismatch(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-eeeeeeee", "systemd:user:restart:*", 2, 30*time.Minute)
@@ -303,7 +303,7 @@ func TestTxApplyRejectsScopeMismatch(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 被撤销条子:文件已被删除(撤销=删文件),与"根本没提供条子"必须可区分。
+// Revoked grant: the file has been deleted (revocation = deleting the file), distinguishable from "no grant supplied".
 func TestTxApplyRejectsRevokedGrant(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 
@@ -316,12 +316,12 @@ func TestTxApplyRejectsRevokedGrant(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 记账失败必须 fail-closed:先记账再执行,记不上就不许执行。
+// Accounting failure must fail closed: accounting happens before execution, and if it cannot record, do not execute.
 func TestTxApplyFailsClosedWhenUsageRecordingFails(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-11111111", "systemd:user:restart:demo.service", 1, 30*time.Minute)
 	writeGrantFile(t, f.grantsDir, g)
-	// 空值的覆盖变量是误配置(dirs 明确拒绝),用量日志路径解析因此失败。
+	// An empty override variable is misconfiguration (dirs explicitly rejects it), so resolving the usage log path fails.
 	t.Setenv("DAEDALUS_TX_DIR", "")
 
 	_, rej := txApply(signerConfig(t), applyIn{
@@ -333,8 +333,8 @@ func TestTxApplyFailsClosedWhenUsageRecordingFails(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 单次性在进程内的并发下必须成立:SDK 只有"读计数/追加计数"两个原语,
-// "读→判→记"三步由消费侧的同一把互斥锁兜住,否则 8 个并发能花掉一张一次条子。
+// Single-use must hold under in-process concurrency: the SDK only offers "read count / append count",
+// and "read→decide→record" is guarded by the consuming side's single mutex; otherwise 8 concurrent calls could spend one single-use grant.
 func TestTxApplyGrantSingleUseUnderConcurrency(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 	g := makeGrant("g-20261120-22222222", "systemd:user:restart:demo.service", 1, 30*time.Minute)
@@ -375,7 +375,7 @@ func TestTxApplyGrantSingleUseUnderConcurrency(t *testing.T) {
 	}
 }
 
-// 第三档只出待办:写 pending(含 argv),不写批准记录,不执行。
+// Tier 3 only emits a pending record: writes pending (with argv), writes no approval record, does not execute.
 func TestTxApplyHumanTierWritesPending(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 
@@ -392,7 +392,7 @@ func TestTxApplyHumanTierWritesPending(t *testing.T) {
 	if got, want := rej.Argv, []string{"systemctl", "--user", "start", "demo.service"}; !equalStrings(got, want) {
 		t.Fatalf("argv = %v, 期望 %v", got, want)
 	}
-	// 提案必须带上 argv 指纹:人抄给 approve --expect-sha256 的就是它。
+	// A proposal must carry the argv fingerprint: it is what humans copy into approve --expect-sha256.
 	if rej.ArgvSHA256 != testArgvSHA256(rej.Argv) {
 		t.Fatalf("argv_sha256 = %q, 期望 %q", rej.ArgvSHA256, testArgvSHA256(rej.Argv))
 	}
@@ -422,7 +422,7 @@ func TestTxApplyHumanTierWritesPending(t *testing.T) {
 		t.Fatalf("AI 不能给自己写批准记录: %v", entries)
 	}
 	requireNoChanges(t, readCalls(t, f.calls))
-	// 出待办不是拒绝:审计记 proposed,并且带 tier=human。
+	// Emitting a pending record is not a rejection: audit records proposed, with tier=human.
 	lines := readAuditLines(t, f.auditLog)
 	if len(lines) != 1 || lines[0].Outcome != "proposed" || lines[0].Args["tier"] != "human" {
 		t.Fatalf("审计 = %+v", lines)
@@ -432,7 +432,7 @@ func TestTxApplyHumanTierWritesPending(t *testing.T) {
 	}
 }
 
-// 第三档即使有有效条子也不执行:条子不构成人亲手档位的许可。
+// Tier 3 never executes even with a valid grant: a grant does not grant permission for the human tier.
 func TestTxApplyHumanTierIgnoresValidGrant(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	g := makeGrant("g-20261120-33333333", "systemd:user:start:demo.service", 2, 30*time.Minute)
@@ -447,12 +447,12 @@ func TestTxApplyHumanTierIgnoresValidGrant(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 有批准记录且 argv 逐字一致 ⇒ 以调用者身份执行(不是 root 代跑)。
+// Approval record present and argv verbatim identical ⇒ execute as the caller's identity (not root on their behalf).
 func TestTxApplyHumanTierWithApprovalExecutes(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	argv := []string{"systemctl", "--user", "start", "demo.service"}
 
-	// 第一次调用拿到确定性的待办 id(AI 出待办)。
+	// First call obtains a deterministic pending id (the AI emits pending).
 	_, rej := txApply(defaultConfig(), applyIn{Kind: "service", Name: "demo.service", DesiredState: "started"})
 	if rej == nil || rej.PendingID == "" {
 		t.Fatalf("第一次调用应出待办: %+v", rej)
@@ -481,14 +481,14 @@ func TestTxApplyHumanTierWithApprovalExecutes(t *testing.T) {
 	}
 }
 
-// 批准绑定的是具体 argv:指纹不一致 ⇒ 拒绝,参数变了就是新动作。
+// Approval binds the concrete argv: fingerprint mismatch ⇒ reject; changed parameters are a new action.
 func TestTxApplyHumanTierWithMismatchedApprovalIsRejected(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	_, rej := txApply(defaultConfig(), applyIn{Kind: "service", Name: "demo.service", DesiredState: "started"})
 	if rej == nil || rej.PendingID == "" {
 		t.Fatalf("第一次调用应出待办: %+v", rej)
 	}
-	// 人批的是另一条 argv(restart),与本次要跑的 start 不是同一动作。
+	// The human approved another argv (restart), which is a different action from the start to run here.
 	wrong := testArgvSHA256([]string{"systemctl", "--user", "restart", "demo.service"})
 	writeApproval(t, f.approvals, rej.PendingID, wrong, "root")
 
@@ -499,7 +499,7 @@ func TestTxApplyHumanTierWithMismatchedApprovalIsRejected(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 幂等:已经在位就直接 noop,不建事务、不调 apply,但审计要留痕。
+// Idempotent: already in desired state ⇒ noop, no transaction, no apply call, but audit still leaves a trace.
 func TestTxApplyIsIdempotentWhenAlreadyInDesiredState(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledRunning)
 
@@ -517,7 +517,7 @@ func TestTxApplyIsIdempotentWhenAlreadyInDesiredState(t *testing.T) {
 	}
 }
 
-// 单元名必须以 .service 结尾:不做隐式补后缀,观测与 propose 吃同一个字面量。
+// The unit name must end in .service: no implicit suffixing; observation and propose consume the same literal.
 func TestTxApplyRejectsNonServiceUnitName(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
 	for _, name := range []string{"demo.timer", "demo"} {
@@ -526,13 +526,13 @@ func TestTxApplyRejectsNonServiceUnitName(t *testing.T) {
 			t.Fatalf("name=%q 期望 invalid_name, 收到 %+v", name, rej)
 		}
 	}
-	// 名称门在观测之前:连 service-observe 都不该被调用。
+	// Name gate runs before observation: not even service-observe should be called.
 	if calls := readCalls(t, f.calls); len(calls) != 0 {
 		t.Fatalf("非法单元名不该触发任何 CLI 调用: %v", calls)
 	}
 }
 
-// 经真实 MCP 会话的端到端:tx_apply 不再是占位,成功时回结构化视图。
+// End-to-end through a real MCP session: tx_apply is no longer a placeholder and returns a structured view on success.
 func TestTxApplyThroughMCPSessionApplies(t *testing.T) {
 	f := newApplyFixture(t, obsEnabledStopped)
 	session, closeSession := connectTestSession(t, defaultConfig())
@@ -556,7 +556,7 @@ func TestTxApplyThroughMCPSessionApplies(t *testing.T) {
 	}
 }
 
-// 拒绝面经 MCP 也必须带机器可读码与 required_scope。
+// Rejections through MCP must also carry a machine-readable code and required_scope.
 func TestTxApplyThroughMCPSessionReturnsStructuredRejection(t *testing.T) {
 	newApplyFixture(t, obsEnabledRunning)
 	session, closeSession := connectTestSession(t, defaultConfig())
@@ -589,7 +589,7 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-// toolText 是单文本块工具结果的紧凑视图。
+// toolText is a compact view of a single-text-block tool result.
 type toolText struct {
 	text    string
 	IsError bool
@@ -611,7 +611,7 @@ func callToolText(t *testing.T, session *mcp.ClientSession, name string, args ma
 	return toolText{text: text.Text, IsError: res.IsError}
 }
 
-// requireNoPending 断言执行者名下没有新待办:批准不可信时不能退化成"重新申请"。
+// requireNoPending asserts there is no new pending record under the executor: an untrusted approval must not degenerate into "request again".
 func requireNoPending(t *testing.T, root string) {
 	t.Helper()
 	entries, err := os.ReadDir(userPendingDir(root))
@@ -623,7 +623,7 @@ func requireNoPending(t *testing.T, root string) {
 	}
 }
 
-// 批准目录被换成符号链接:批准不可信 ⇒ 拒绝,且不重新出待办。
+// Approvals dir swapped for a symlink: approval untrusted ⇒ reject, and do not emit a new pending record.
 func TestTxApplyRejectsSymlinkedApprovalsDir(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	realDir := filepath.Join(t.TempDir(), "real-approvals")
@@ -642,7 +642,7 @@ func TestTxApplyRejectsSymlinkedApprovalsDir(t *testing.T) {
 	requireNoPending(t, f.pending)
 }
 
-// 批准目录组/其他可写:这道门就不存在了,按批准不可信拒绝。
+// Approvals dir group/other writable: this gate no longer exists, so reject as approval untrusted.
 func TestTxApplyRejectsWritableApprovalsDir(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	if err := os.MkdirAll(f.approvals, 0o755); err != nil {
@@ -659,7 +659,7 @@ func TestTxApplyRejectsWritableApprovalsDir(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 批准目录属主不是 root:目录里的文件不再只可能由 root 写,批准无效。
+// Approvals dir owner is not root: files inside are no longer guaranteed to be written only by root, approval invalid.
 func TestTxApplyRejectsUnexpectedApprovalsDirOwner(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	if err := os.MkdirAll(f.approvals, 0o755); err != nil {
@@ -674,7 +674,7 @@ func TestTxApplyRejectsUnexpectedApprovalsDirOwner(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 批准记录被换成符号链接:内容来自批准目录之外,按批准不可信拒绝。
+// Approval record swapped for a symlink: content comes from outside the approvals dir, reject as approval untrusted.
 func TestTxApplyRejectsSymlinkedApprovalRecord(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	_, rej := txApply(defaultConfig(), applyIn{Kind: "service", Name: "demo.service", DesiredState: "started"})
@@ -702,8 +702,8 @@ func TestTxApplyRejectsSymlinkedApprovalRecord(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 工具描述是人读的那一面:必须点明三种 kind 的形状与"查不到 ⇒ human 档",
-// 否则客户端只会照着 service 的形状去猜另外两种 kind。
+// Tool descriptions are the human-facing side: must state the shapes of all three kinds and "not found ⇒ human tier",
+// otherwise clients would guess the other two kinds from service's shape.
 func TestToolDescriptionsCoverTaskAndContainer(t *testing.T) {
 	session, closeSession := connectTestSession(t, defaultConfig())
 	defer closeSession()

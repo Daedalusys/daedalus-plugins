@@ -1,10 +1,10 @@
 package main
 
-// tools_read_test.go —— tx_status / tx_list / tx_pending / tx_rollback 的读面与回滚门。
+// tools_read_test.go — read surfaces of tx_status / tx_list / tx_pending / tx_rollback and the rollback gate.
 //
-// 读面要钉的是"看到的与 journal 里写的一致";回滚要钉的是"它不是免票通道":
-// 第三档目标必须被拒,而且拒绝发生在调用 tx CLI 的 rollback 之前。夹具一律用
-// 环境变量把日志/待办/审计落点指到临时目录,并把 txBinary 换成假 CLI。
+// The read surface pins "what you see matches what the journal says"; rollback pins that "it is not a free pass":
+// tier-3 targets must be rejected, and rejection happens before calling the tx CLI's rollback. Fixtures always use
+// env vars to point log/pending/audit locations at temp dirs, and swap txBinary for a fake CLI.
 
 import (
 	"context"
@@ -23,9 +23,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pending"
 )
 
-// readFakeCLI 只回放读面与回滚:status 由 FAKE_STATUS_JSON 注入,service-observe
-// 由 FAKE_OBSERVE_JSON 注入,rollback 回一份成功日志。调用流水用来证明
-// "拒绝时 rollback 一次都没发生"。
+// readFakeCLI replays only read surfaces and rollback: status comes from FAKE_STATUS_JSON, service-observe
+// from FAKE_OBSERVE_JSON, and rollback returns a success log. The call log proves
+// "on rejection rollback never happened".
 const readFakeCLI = `printf '%s\n' "$*" >> "$TX_CALL_LOG"
 case "$1" in
   service-observe)
@@ -43,7 +43,7 @@ case "$1" in
     ;;
 esac`
 
-// readFixture 是读面用例的隔离落点。
+// readFixture is the isolation location for read-surface tests.
 type readFixture struct {
 	calls    string
 	txDir    string
@@ -51,8 +51,8 @@ type readFixture struct {
 	auditLog string
 }
 
-// newReadFixture 铺好隔离环境并装上假 CLI。statusJSON 决定 status 子命令的应答;
-// 空串表示该用例不调用 status(如 tx_list 直接读日志目录)。
+// newReadFixture sets up the isolated env and installs the fake CLI. statusJSON determines the status subcommand response;
+// an empty string means this test does not call status (e.g. tx_list reads the journal dir directly).
 func newReadFixture(t *testing.T, observeJSON, statusJSON string) readFixture {
 	t.Helper()
 	isolateRuntime(t)
@@ -76,7 +76,7 @@ func newReadFixture(t *testing.T, observeJSON, statusJSON string) readFixture {
 	return f
 }
 
-// writeJournal 落一份最小 journal:名字即 id,内容含 id/created_at/status/steps。
+// writeJournal writes a minimal journal: name is the id; content holds id/created_at/status/steps.
 func writeJournal(t *testing.T, dir, id, status, createdAt string, steps []any) string {
 	t.Helper()
 	if steps == nil {
@@ -99,15 +99,15 @@ func writeJournal(t *testing.T, dir, id, status, createdAt string, steps []any) 
 	return path
 }
 
-// writePendingFixture 落一份待办,形状与 daedalus-tx approve 的线上契约一致。
-// 落点是执行者自己的待办目录(磁盘上按 uid 分目录),不是待办根目录。
+// writePendingFixture writes a pending record whose shape matches the daedalus-tx approve wire contract.
+// The location is the executor's own pending dir (per-uid on disk), not the pending root.
 func writePendingFixture(t *testing.T, root, id string, argv []string) string {
 	t.Helper()
 	return writePendingAt(t, userPendingDir(root), id, argv)
 }
 
-// writePendingAt 把待办写进指定目录:跨用户用例要往"别人的目录"里放一份,
-// 用来证明读侧只列自己的那一份。
+// writePendingAt writes a pending record into a given dir: cross-user tests need to place one in "someone else's dir",
+// proving the read side lists only its own.
 func writePendingAt(t *testing.T, dir, id string, argv []string) string {
 	t.Helper()
 	doc := pending.Pending{
@@ -135,7 +135,7 @@ func writePendingAt(t *testing.T, dir, id string, argv []string) string {
 	return path
 }
 
-// tx_status 把 CLI 的 id/status/steps 原样映射成 tx_id/state/steps,不多不少。
+// tx_status maps the CLI's id/status/steps verbatim to tx_id/state/steps, no more no less.
 func TestTxStatusPassesThroughCoreFields(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -172,7 +172,7 @@ func TestTxStatusPassesThroughCoreFields(t *testing.T) {
 	}
 }
 
-// 非法 tx-id 在触碰 CLI/日志路径之前就被拒。
+// Invalid tx-id is rejected before touching the CLI/log path.
 func TestTxStatusRejectsMalformedTxID(t *testing.T) {
 	f := newReadFixture(t, obsEnabledRunning, "")
 
@@ -185,13 +185,13 @@ func TestTxStatusRejectsMalformedTxID(t *testing.T) {
 	}
 }
 
-// tx_list 直接读日志目录:时间倒序、limit 生效、杂散文件不参与。
+// tx_list reads the journal dir directly: time descending, limit applies, stray files excluded.
 func TestTxListOrdersDescendingAndRespectsLimit(t *testing.T) {
 	f := newReadFixture(t, obsEnabledRunning, "")
 	writeJournal(t, f.txDir, "aaaaaaaaaaaaaaaa", "applied", "2026-11-20T10:00:00Z", nil)
 	writeJournal(t, f.txDir, "bbbbbbbbbbbbbbbb", "failed", "2026-11-20T12:00:00Z", nil)
 	writeJournal(t, f.txDir, "cccccccccccccccc", "proposed", "2026-11-20T11:00:00Z", nil)
-	// 杂散文件不是 journal:不该让 list 变红,也不该出现在结果里。
+	// Stray files are not journals: must not turn list red, nor appear in results.
 	if err := os.WriteFile(filepath.Join(f.txDir, "notatx.json"), []byte(`{"id":"x"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestTxListOrdersDescendingAndRespectsLimit(t *testing.T) {
 	}
 }
 
-// 形状合法的 journal 读不出来 = journal 损坏,如实报错而不是静默少一条。
+// A shape-valid journal that cannot be read = corrupt journal: report an error rather than silently dropping one.
 func TestTxListFailsOnCorruptJournal(t *testing.T) {
 	f := newReadFixture(t, obsEnabledRunning, "")
 	if err := os.WriteFile(filepath.Join(f.txDir, "aaaaaaaaaaaaaaaa.json"), []byte("{not json"), 0o644); err != nil {
@@ -241,8 +241,8 @@ func TestTxListFailsOnCorruptJournal(t *testing.T) {
 	}
 }
 
-// tx_pending 只列待办 *.json;argv 原样透出,argv_sha256 是同一算法算出的指纹;
-// 整个调用不写任何东西。
+// tx_pending lists only pending *.json; argv passed through verbatim, argv_sha256 computed by the same algorithm;
+// the whole call writes nothing.
 func TestTxPendingListsOnlyPendingFiles(t *testing.T) {
 	f := newReadFixture(t, obsEnabledRunning, "")
 	argv := []string{"systemctl", "--user", "restart", "demo.service"}
@@ -289,7 +289,7 @@ func TestTxPendingListsOnlyPendingFiles(t *testing.T) {
 	}
 }
 
-// 待办目录不存在 ⇒ 空列表,不是错误(全新机器还没出过待办)。
+// Pending dir absent ⇒ empty list, not an error (a fresh machine has never emitted pending).
 func TestTxPendingMissingDirIsEmpty(t *testing.T) {
 	newReadFixture(t, obsEnabledRunning, "")
 
@@ -302,8 +302,8 @@ func TestTxPendingMissingDirIsEmpty(t *testing.T) {
 	}
 }
 
-// tx_pending 只列执行者自己那份待办目录:别人的待办落在 <根>/<别人的 uid>/,
-// 这里既不该看见、也不该因为读不到别人的目录而报错。
+// tx_pending lists only the executor's own pending dir: others' pending records live in <root>/<other uid>/,
+// which must be neither visible here nor cause an error because they cannot be read.
 func TestTxPendingOnlyOwnRequests(t *testing.T) {
 	f := newReadFixture(t, obsEnabledRunning, "")
 	ownArgv := []string{"systemctl", "--user", "restart", "demo.service"}
@@ -327,7 +327,7 @@ func TestTxPendingOnlyOwnRequests(t *testing.T) {
 	}
 }
 
-// 回滚不是免票通道:第三档目标必须拒绝,且 rollback 子命令一次都不许被调用。
+// Rollback is not a free pass: tier-3 targets must be rejected, and the rollback subcommand must never be called once.
 func TestTxRollbackIsSubjectToTier(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -370,7 +370,7 @@ func TestTxRollbackIsSubjectToTier(t *testing.T) {
 	}
 }
 
-// 非第三档目标按正常回滚执行,结果里带重新判定的 tier。
+// Non-tier-3 targets roll back normally, with the reclassified tier in the result.
 func TestTxRollbackExecutesWhenTargetIsNotHuman(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -389,7 +389,7 @@ func TestTxRollbackExecutesWhenTargetIsNotHuman(t *testing.T) {
 	}
 }
 
-// 空事务没有可判定的目标作用域:拒绝而不是把"无目标"当"自动通过"。
+// An empty transaction has no target scope to classify: reject rather than treating "no targets" as "automatically allowed".
 func TestTxRollbackRejectsTransactionWithoutTargets(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"proposed","steps":[]}`
@@ -404,7 +404,7 @@ func TestTxRollbackRejectsTransactionWithoutTargets(t *testing.T) {
 	}
 }
 
-// 非 service.set 步骤无法重建作用域:fail-closed,不猜、不调用 rollback。
+// Non-service.set steps cannot rebuild a scope: fail closed, do not guess, do not call rollback.
 func TestTxRollbackRejectsUnsupportedStepAdapter(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
@@ -420,7 +420,7 @@ func TestTxRollbackRejectsUnsupportedStepAdapter(t *testing.T) {
 	}
 }
 
-// 走真实 MCP 会话确认四个工具已接线(不再返回占位错误)。
+// Through a real MCP session, confirm the four tools are wired (no longer return placeholder errors).
 func TestReadToolsThroughMCPSession(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied","steps":[]}`
@@ -469,7 +469,7 @@ func TestReadToolsThroughMCPSession(t *testing.T) {
 	}
 }
 
-// toolResultText 取单文本块的正文。
+// toolResultText extracts the text of a single text block.
 func toolResultText(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	if len(res.Content) != 1 {

@@ -1,9 +1,10 @@
-// apply.go —— tx_apply 的主流程:判定 → 三档分派 → 执行 / 出待办 → 审计。
+// apply.go — main flow of tx_apply: classify → dispatch across three tiers → execute / emit pending → audit.
 //
-// 判定本身是纯函数(preview.go 的 buildPreview);本文件只回答"拿到判定后做什么":
-// auto 直接走事务,confirm 先消费条子(记账与判定在同一把进程内锁下),human 只出
-// 待办,等人写好批准记录再来一次才执行。所有拒绝都以机器可读码返回:客户端按码
-// 分支,人看 reason 与 detail。
+// Classification itself is a pure function (buildPreview in preview.go); this file only answers
+// "what to do with a verdict": auto runs the transaction directly, confirm first consumes a grant
+// (accounting and classification under the same in-process lock), human only emits a pending record
+// and executes after a human-written approval arrives. Every rejection returns a machine-readable
+// code: clients branch on the code while humans read reason and detail.
 package main
 
 import (
@@ -17,14 +18,14 @@ import (
 )
 
 const (
-	// toolApply 是本工具在审计链里的名字(与 manifest.tools 逐字一致)。
+	// toolApply is this tool's name in the audit chain (verbatim match with manifest.tools).
 	toolApply = "tx_apply"
-	// pendingTTL 是待办的有效期:过期未批准即作废,AI 需重新申请。
+	// pendingTTL is the pending-record lifetime: unapproved past expiry it is void and the AI must request again.
 	pendingTTL = time.Hour
 )
 
-// 拒绝码。每个码对应一个独立的失败前提 —— 混成一个 "denied" 会让客户端与运维
-// 都失去"到底缺什么"的信息。
+// Rejection codes. Each code maps to a distinct failure premise — collapsing them into a single
+// "denied" would leave clients and operators without the "what is missing" signal.
 const (
 	codeGrantRequired      = "grant_required"
 	codeGrantForOtherUser  = "grant_for_other_user"
@@ -39,17 +40,18 @@ const (
 	codeApprovalUntrusted  = "approval_untrusted"
 	codeApprovalMismatch   = "approval_mismatch"
 	codeApprovalStale      = "approval_stale"
-	// codeApprovalForOtherUser 与 codeApprovalConsumed 是两条独立的拒绝前提:
-	// 前者是"批的不是你的请求",后者是"这份批准已经用掉了"。混成一个码,
-	// 客户端就分不出"该找谁批"和"该重新批"。
+	// codeApprovalForOtherUser and codeApprovalConsumed are two distinct rejection premises:
+	// the former means "the approval was not for your request", the latter "this approval
+	// was already used". One merged code would leave clients unable to tell "who should
+	// approve this" from "request a fresh approval".
 	codeApprovalForOtherUser = "approval_for_other_user"
 	codeApprovalConsumed     = "approval_consumed"
 	codePendingWriteFailed   = "pending_write_failed"
 	codeTxFailed             = "tx_failed"
 )
 
-// applyIn 是 tx_apply 的入参。GrantID 只在第二档有意义;Actor 是客户端自报身份,
-// 只作审计线索,绝不参与任何判据。
+// applyIn is the input of tx_apply. GrantID only matters on tier 2; Actor is client-asserted
+// identity, used only as an audit clue and never in any decision rule.
 type applyIn struct {
 	Kind         string `json:"kind"`
 	Name         string `json:"name"`
@@ -58,7 +60,7 @@ type applyIn struct {
 	Actor        string `json:"actor"`
 }
 
-// applyView 是执行成功(含幂等)时的应答。
+// applyView is the response on success (including idempotent noop).
 type applyView struct {
 	TxID       string   `json:"tx_id,omitempty"`
 	Tier       string   `json:"tier"`
@@ -71,26 +73,28 @@ type applyView struct {
 	ApprovedBy string   `json:"approved_by,omitempty"`
 }
 
-// applyRejection 是拒绝面:error 是机器可读码,tier/required_scope 让客户端知道
-// 下一步该做什么,reason/detail 给人看。第三档的拒绝还带 pending_id 与 argv。
+// applyRejection is the rejection surface: error is a machine-readable code, tier/required_scope
+// tell clients what to do next, and reason/detail are for humans. Tier-3 rejections also carry
+// pending_id and argv.
 type applyRejection struct {
 	Error         string   `json:"error"`
 	Tier          string   `json:"tier,omitempty"`
 	RequiredScope []string `json:"required_scope,omitempty"`
 	PendingID     string   `json:"pending_id,omitempty"`
 	Argv          []string `json:"argv,omitempty"`
-	// ArgvSHA256 是待批准 argv 的指纹:人把它抄给 daedalus-tx approve --expect-sha256,
-	// 批准才绑定在自己看过的那一条命令上。
+	// ArgvSHA256 is the fingerprint of the argv awaiting approval: the human copies it into
+	// daedalus-tx approve --expect-sha256 so the approval binds to the exact command they reviewed.
 	ArgvSHA256 string `json:"argv_sha256,omitempty"`
-	// AvailableGrants 回带"你手上其实能用哪些条子":条子目录对 agent 不可见,
-	// 只靠人抄 id 的话,一张能用的条子等于不存在。
+	// AvailableGrants returns "which grants you can actually use": the grant directory is
+	// invisible to the agent, so a usable grant whose id a human had to copy is as good as absent.
 	AvailableGrants []grantBrief `json:"available_grants,omitempty"`
 	Reason          string       `json:"reason"`
 	Detail          string       `json:"detail,omitempty"`
 }
 
-// txApply 是一次受控变更的完整判定与执行。审计在这里统一写:不论执行、幂等、
-// 拒绝还是失败,都必须留下一条带 tier 的证据。
+// txApply is the full classification and execution of one controlled change. Auditing is written
+// here in one place: execution, idempotent noop, rejection, and failure all must leave evidence
+// carrying a tier.
 func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	args := baseAuditArgs(in)
 
@@ -102,9 +106,9 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 		return applyView{}, rej
 	}
 
-	// 属性在每次 apply 时重新观测:签发时的判定结果不算数。
-	// 只读观测按 kind 取:service → service-observe,task → task-observe,
-	// container → container-observe;查不到 ⇒ known=false ⇒ 属性未知闸门 ⇒ 最严档。
+	// Attributes are re-observed on every apply: a verdict from issuance time does not count.
+	// Read-only observation is selected per kind: service → service-observe, task → task-observe,
+	// container → container-observe; not found ⇒ known=false ⇒ unknown-attribute gate ⇒ strictest tier.
 	obs := observeForKind(in.Kind, unit)
 	view, serr := buildPreview(in.Kind, in.DesiredState, unit, domainUser, cfg, obs)
 	if serr != nil {
@@ -117,9 +121,10 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	args["scope"] = view.Scope
 	args["decision_path"] = []string{view.Reason}
 
-	// 事务的两键必须与"将被批准的 argv"同源:从这里往下,目标名与期望状态
-	// 一律取 argv 反解出来的值,不再抄请求里的字面量 —— 否则改了动词表,
-	// 批准的是一条命令、执行的却是另一个动作。
+	// The two transaction keys must come from the same source as the "argv to be approved":
+	// from here down, target name and desired state come from parsing argv, not from the
+	// request literals — otherwise editing the verb table approves one command while executing
+	// another action.
 	intent, ok := intentFromArgv(in.Kind, view.Argv)
 	if !ok {
 		args["error"] = codeTxFailed
@@ -136,7 +141,7 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	args["name"] = intent.Name
 	args["desired_state"] = intent.DesiredState
 
-	// 幂等先于档位分派:没有任何变更发生,也就没有需要授权的动作。
+	// Idempotency precedes tier dispatch: when nothing changes there is no action to authorize.
 	if alreadyInDesiredState(view.DesiredState, obs) {
 		recordAudit(toolApply, "noop", args, nil)
 		return applyView{
@@ -158,11 +163,12 @@ func txApply(cfg *autonomy.Config, in applyIn) (applyView, *applyRejection) {
 	}
 }
 
-// runTransaction 真正执行变更:begin → propose → apply,三步任何一步失败都如实报错。
+// runTransaction performs the change: begin → propose → apply, reporting any failed step faithfully.
 //
-// propose 的两键(name + desired_state)从**被批准的 argv**反解而来,不是从请求
-// 里抄:批准与执行必须是同一件事的两种写法,否则改了动词表就会批准另一个动作。
-// 反解不出来就拒绝 —— 绝不猜,更不能退回请求里的期望状态。
+// propose's two keys (name + desired_state) are parsed from the **approved argv**, never copied
+// from the request: approval and execution must be two spellings of the same thing, or editing
+// the verb table would approve a different action. If parsing fails, reject — never guess, and
+// never fall back to the request's desired state.
 func runTransaction(view previewView, args map[string]any) (applyView, *applyRejection) {
 	intent, ok := intentFromArgv(view.Kind, view.Argv)
 	if !ok {
@@ -184,8 +190,8 @@ func runTransaction(view previewView, args map[string]any) (applyView, *applyRej
 	}
 	txID, err := runSetTransaction(spec.Adapter, intent.Name, intent.DesiredState)
 	if err != nil {
-		// begin 成功过就有 journal 在盘上:tx id 必须进审计与拒绝体,
-		// 否则失败的那次调用与孤儿事务之间没有任何可查的线索。
+		// A successful begin leaves a journal on disk: the tx id must reach the audit record and
+		// rejection body, otherwise the failed call and the orphan transaction share no clue.
 		detail := shortErrText(err)
 		if txID != "" {
 			args["tx_id"] = txID
@@ -211,7 +217,7 @@ func runTransaction(view previewView, args map[string]any) (applyView, *applyRej
 	}, nil
 }
 
-// runWithGrant 走第二档:条子是必要条件,校验与记账在消费侧完成。
+// runWithGrant is tier 2: a grant is necessary, and validation plus accounting happen on the consuming side.
 func runWithGrant(cfg *autonomy.Config, in applyIn, view previewView, args map[string]any) (applyView, *applyRejection) {
 	if in.GrantID == "" {
 		rej := &applyRejection{
@@ -225,7 +231,7 @@ func runWithGrant(cfg *autonomy.Config, in applyIn, view previewView, args map[s
 		attachAvailableGrants(rej)
 		return deny(args, rej)
 	}
-	// 审计只记条子 id:条子里的 note 与自报字段一律不进链。
+	// Audit records only the grant id: the grant's note and self-reported fields never enter the chain.
 	args["grant_id"] = in.GrantID
 
 	scope, err := autonomy.ParseScope(view.Scope)
@@ -239,14 +245,14 @@ func runWithGrant(cfg *autonomy.Config, in applyIn, view previewView, args map[s
 	}
 	if rej := consumeGrant(cfg, in.GrantID, scope, time.Now()); rej != nil {
 		rej.Tier = view.Tier
-		// 传了条子却不是给你的:顺手告诉它该换成哪张。
+		// A grant was passed but is not for you: also tell the caller which grant to use instead.
 		if rej.Error == codeGrantForOtherUser {
 			attachAvailableGrants(rej)
 		}
 		return deny(args, rej)
 	}
 
-	// 条子通过 ⇒ 记账已完成,先记账再执行。执行结果直接决定 outcome。
+	// Grant passed ⇒ accounting is complete; accounting precedes execution. The execution result decides outcome.
 	result, rej := runTransaction(view, args)
 	if rej == nil {
 		result.GrantID = in.GrantID
@@ -254,7 +260,7 @@ func runWithGrant(cfg *autonomy.Config, in applyIn, view previewView, args map[s
 	return result, rej
 }
 
-// runHuman 走第三档:条子不构成许可;只出待办,等人批准同一份 argv。
+// runHuman is tier 3: a grant is not permission; it only emits a pending record until a human approves the same argv.
 func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *applyRejection) {
 	pendingID := pending.DeriveID(in.Kind, view.Name, view.DesiredState, view.Scope, executorUID)
 	args["pending_id"] = pendingID
@@ -262,7 +268,7 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 	status, approval, err := loadApproval(pendingID, view.Argv, time.Now())
 	switch status {
 	case approvalUntrusted:
-		// 目录/记录在审查之后被换掉的可能必须当拒绝处理,不能当"没有批准"。
+		// A directory/record swapped after review must be rejected, not treated as "no approval".
 		return deny(args, &applyRejection{
 			Error:  codeApprovalUntrusted,
 			Tier:   view.Tier,
@@ -277,8 +283,9 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 			Detail: "批准记录里的 argv_sha256 与本次将执行的 argv 不一致,请重新申请待办并重新批准",
 		})
 	case approvalStale:
-		// 批准过期不是"没批准":重新出一份待办会把人已经批过的事实抹掉,
-		// 而过期这件事必须让人看见 —— 所以单独一个码,要求重新申请、重新批。
+		// An expired approval is not "no approval": emitting a fresh pending record would erase
+		// the fact a human already approved, and expiration must stay visible — hence a separate
+		// code requiring a new request and a new approval.
 		return deny(args, &applyRejection{
 			Error:  codeApprovalStale,
 			Tier:   view.Tier,
@@ -286,8 +293,9 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 			Detail: shortErrText(err),
 		})
 	case approvalForOtherUser:
-		// 批准记录在,但批的不是本人这份请求:不许执行,也不许退化成"重新出待办"
-		// —— 那会把"别人被批了"这件事悄悄变成"你还没申请"。
+		// The approval record exists but is not for this request: do not execute, and do not
+		// degenerate into "emit a new pending" — that would quietly turn "someone else's request
+		// was approved" into "you have not requested yet".
 		return deny(args, &applyRejection{
 			Error:  codeApprovalForOtherUser,
 			Tier:   view.Tier,
@@ -296,9 +304,10 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 		})
 	case approvalTrusted:
 		args["approved_by"] = approval.ApprovedBy
-		// 占住即烧掉:标记落盘之后这份批准就不再可用。故意不做"执行失败就释放"
-		// 的补偿 —— 释放等于把"一次性"退回"窗口内无限次",而人批的是这一件事
-		// 这一次;失败要人重新批。
+		// Claiming burns it: once the mark is on disk the approval is unusable. There is
+		// deliberately no "release on execution failure" compensation — releasing would turn
+		// "one-shot" back into "unlimited within the window", while the human approved this
+		// one action once; on failure the human must approve again.
 		if err := claimApproval(pendingID); err != nil {
 			if errors.Is(err, errApprovalConsumed) {
 				return deny(args, &applyRejection{
@@ -308,7 +317,7 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 					Detail: shortErrText(err),
 				})
 			}
-			// 占不住(消费目录不可用)⇒ 一次性无法保证,只能拒绝执行。
+			// Cannot claim (consumption dir unavailable) ⇒ one-shot cannot be guaranteed, so reject execution.
 			return deny(args, &applyRejection{
 				Error:  codeTxFailed,
 				Tier:   view.Tier,
@@ -324,7 +333,7 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 		return result, rej
 	}
 
-	// 没有批准记录 ⇒ 新出一份待办(同 id 覆盖,刷新有效期)。
+	// No approval record ⇒ emit a new pending record (same id overwrites, refreshing expiry).
 	now := time.Now()
 	if err := writePending(pending.Pending{
 		ID:           pendingID,
@@ -344,7 +353,7 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 			Detail: shortErrText(err),
 		})
 	}
-	// 出待办不是拒绝:审计如实记 proposed(不出错、也没执行),证据链才说得通。
+	// Emitting a pending record is not a rejection: the audit faithfully records proposed (no error, not executed), keeping the evidence chain coherent.
 	recordAudit(toolApply, "proposed", args, nil)
 	return applyView{}, &applyRejection{
 		Error:      codeApprovalRequired,
@@ -358,15 +367,16 @@ func runHuman(in applyIn, view previewView, args map[string]any) (applyView, *ap
 	}
 }
 
-// deny 统一落 denied 审计并原样返回拒绝:审计与应答必须是同一份事实。
+// deny records the denied audit entry and returns the rejection unchanged: audit and response must state the same fact.
 func deny(args map[string]any, rej *applyRejection) (applyView, *applyRejection) {
 	args["error"] = rej.Error
 	recordAudit(toolApply, "denied", args, nil)
 	return applyView{}, rej
 }
 
-// attachAvailableGrants 在拒绝体上回带「你手上其实能用哪些条子」。
-// 枚举失败就不带:宁可少一条线索,也不让拒绝本身因为附加信息变成另一个错误。
+// attachAvailableGrants attaches "which grants you can actually use" to the rejection.
+// If enumeration fails, omit it: better to lose a clue than to turn the rejection itself
+// into a different error through attached information.
 func attachAvailableGrants(rej *applyRejection) {
 	usable, _, err := listUsableGrants()
 	if err != nil || len(usable) == 0 {
@@ -375,8 +385,9 @@ func attachAvailableGrants(rej *applyRejection) {
 	rej.AvailableGrants = usable
 }
 
-// grantForTarget 是签发建议里的 --for 取值:翻不出账号名时退回占位符,
-// 让文案仍然可照抄(空值会变成一句读不通的话)。
+// grantForTarget is the --for value in issuance advice: when the account name cannot be
+// resolved, fall back to a placeholder so the text stays copy-pasteable (an empty value
+// would read as a broken sentence).
 func grantForTarget() string {
 	if executorName == "" {
 		return "<你的用户名>"
@@ -384,10 +395,10 @@ func grantForTarget() string {
 	return executorName
 }
 
-// alreadyInDesiredState 判定"没有变更可做"。只收三个不涉及中间态的组合:
-// started 且已在跑、enabled 且已启用、disabled 且已停用。
-// stopped 不算幂等 —— 对 failed 单元执行 stop 会清掉失败状态,那不是 noop;
-// restarted 永远有中断副作用,不能省。
+// alreadyInDesiredState decides "no change to make". Accepts only three combinations with no
+// intermediate state: started and already running, enabled and already enabled, disabled and
+// already disabled. stopped is not idempotent — stopping a failed unit clears its failed state,
+// which is not a noop; restarted always has a disruption side effect and cannot be skipped.
 func alreadyInDesiredState(desiredState string, obs observation) bool {
 	if !obs.known {
 		return false
@@ -404,7 +415,7 @@ func alreadyInDesiredState(desiredState string, obs observation) bool {
 	}
 }
 
-// requiredScope 保证拒绝里恒有非空的作用域清单:空数组会被客户端读成"不需要"。
+// requiredScope guarantees the rejection always carries a non-empty scope list: an empty array reads to clients as "nothing required".
 func requiredScope(view previewView) []string {
 	if len(view.RequiredScope) != 0 {
 		return view.RequiredScope
@@ -412,8 +423,9 @@ func requiredScope(view previewView) []string {
 	return []string{view.Scope}
 }
 
-// baseAuditArgs 是审计 args 的稳定骨架:键齐(值可为空),拒绝与成功同形,
-// 下游按固定字段消费,不必猜哪次调用少了哪个键。
+// baseAuditArgs is the stable skeleton of audit args: all keys present (values may be empty),
+// rejections and successes share the same shape, so downstream consumes fixed fields without
+// guessing which key a call omitted.
 func baseAuditArgs(in applyIn) map[string]any {
 	return map[string]any{
 		"kind":          in.Kind,
