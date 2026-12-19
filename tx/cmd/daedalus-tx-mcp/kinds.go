@@ -1,7 +1,9 @@
-// kinds.go —— kind 描述表:适配器、动词表、名称门、作用域与 argv 的唯一事实源。
+// kinds.go — kind descriptor table: single source of truth for adapter, verb table, name
+// gates, scope, and argv.
 //
-// preview / apply / rollback 三个面都从这里取事实;表外 kind 或表外期望状态一律
-// 拒绝,名称门不做任何隐式补后缀(补了就会"观测 A、实际改 B")。
+// preview / apply / rollback all take facts from here; unknown kinds or unknown desired
+// states are rejected, and name gates never append a suffix implicitly (that would "observe A
+// while changing B").
 package main
 
 import (
@@ -22,12 +24,13 @@ const (
 	adapterContainerSet = "container.set"
 )
 
-// containerNamePattern 逐字照抄 core 的 podmanNamePattern:两处门必须一致,
-// 否则插件放行、core 才拒。首字符类排除 - 与 .(argv 注入与隐藏文件语义)。
+// containerNamePattern is copied verbatim from core's podmanNamePattern: both gates must
+// agree, otherwise the plugin allows what core then rejects. The leading character class
+// excludes - and . (argv injection and hidden-file semantics).
 var containerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_@][A-Za-z0-9_.@-]*$`)
 
-// kindSpec 描述一种受控变更对象:适配器、作用域运行时/域、期望状态→动作表、
-// 名称门、argv 组装与 argv 反解。
+// kindSpec describes one controlled-change object: adapter, runtime/domain for scopes,
+// desired-state→action table, name gate, argv assembly, and argv parsing.
 type kindSpec struct {
 	Kind      string
 	Adapter   string
@@ -39,8 +42,9 @@ type kindSpec struct {
 	Intent    func(argv []string) (name, desiredState string, ok bool)
 }
 
-// scope 按 kind 的运行时与域组装作用域。域只挂在 systemd 上:container 的
-// Domain 为空,输出三段串(带域会让 autonomy.ParseScope 直接失败)。
+// scope builds the scope from the kind's runtime and domain. Domain hangs only on systemd:
+// container's Domain is empty, producing a three-segment string (a domain would make
+// autonomy.ParseScope fail directly).
 func (s kindSpec) scope(verb, name string) autonomy.Scope {
 	return autonomy.Scope{Runtime: s.Runtime, Domain: s.Domain, Action: verb, Target: name}
 }
@@ -57,7 +61,7 @@ var (
 		"enabled":  "enable",
 		"disabled": "disable",
 	}
-	// absent 的作用域动作是 remove(autonomy 词表),podman 实际子命令是 rm --force。
+	// absent's scope action is remove (autonomy vocabulary); podman's actual subcommand is rm --force.
 	containerKindVerbs = map[string]string{
 		"started": "start",
 		"stopped": "stop",
@@ -167,7 +171,7 @@ var containerKindSpec = kindSpec{
 
 var kindSpecs = []kindSpec{serviceKindSpec, taskKindSpec, containerKindSpec}
 
-// lookupKind 按 kind 取描述;未知 kind(含 package/policy)返回 false。
+// lookupKind returns the descriptor for kind; unknown kinds (including package/policy) return false.
 func lookupKind(kind string) (kindSpec, bool) {
 	for _, spec := range kindSpecs {
 		if spec.Kind == kind {
@@ -177,7 +181,7 @@ func lookupKind(kind string) (kindSpec, bool) {
 	return kindSpec{}, false
 }
 
-// kindForAdapter 按适配器取描述(回滚面用):journal 里只记适配器名。
+// kindForAdapter returns the descriptor by adapter (for rollback): journals only record the adapter name.
 func kindForAdapter(adapter string) (kindSpec, bool) {
 	for _, spec := range kindSpecs {
 		if spec.Adapter == adapter {
@@ -187,14 +191,14 @@ func kindForAdapter(adapter string) (kindSpec, bool) {
 	return kindSpec{}, false
 }
 
-// verbForDesiredState 把期望状态翻成 systemctl 动词;表外一律不认。
+// verbForDesiredState maps a desired state to the systemctl verb; anything outside the table is rejected.
 func verbForDesiredState(desiredState string) (string, bool) {
 	verb, ok := serviceKindVerbs[desiredState]
 	return verb, ok
 }
 
-// desiredStateForVerb 把 systemctl 动词翻回期望状态。执行侧从"被批准的 argv"
-// 反解意图时走这条路,与 verbForDesiredState 互为逆运算。
+// desiredStateForVerb maps a systemctl verb back to a desired state. The execution side uses
+// this to parse intent from "the approved argv"; it is the inverse of verbForDesiredState.
 func desiredStateForVerb(verb string) (string, bool) {
 	return desiredStateForVerbIn(serviceKindVerbs, verb)
 }
@@ -208,18 +212,19 @@ func desiredStateForVerbIn(verbs map[string]string, verb string) (string, bool) 
 	return "", false
 }
 
-// intent 是"被批准的 argv"反解出来的执行意图:kind + 目标名 + 期望状态。
+// intent is the execution intent parsed from "the approved argv": kind + target name + desired state.
 type intent struct {
 	Kind         string
 	Name         string
 	DesiredState string
 }
 
-// intentFromArgv 按 kind 从待执行的 argv 反解出事务两键。
+// intentFromArgv parses the two transaction keys from the argv to execute, by kind.
 //
-// 这是"批准"与"执行"的结构性绑定点:人批准的是 argv,事务走的是两键,
-// 两者若各算各的,改一处就会批准另一个动作。反解不出就返回 false ——
-// 调用方必须 fail-closed,绝不退回请求里的 desired_state。
+// This is the structural binding point between "approval" and "execution": humans approve
+// argv, while transactions use two keys; computing each separately would let one edit approve
+// a different action. If parsing fails return false — callers must fail closed and never fall
+// back to desired_state from the request.
 func intentFromArgv(kind string, argv []string) (intent, bool) {
 	spec, ok := lookupKind(kind)
 	if !ok {
@@ -232,10 +237,11 @@ func intentFromArgv(kind string, argv []string) (intent, bool) {
 	return intent{Kind: spec.Kind, Name: name, DesiredState: desiredState}, true
 }
 
-// normalizeTimerName 是 task 名称门:必须显式以 .timer 结尾,原样回显。
+// normalizeTimerName is the task name gate: must explicitly end in .timer, returned verbatim.
 //
-// core 的 normalizeTimerName 会隐式补 .timer;插件这里不能跟着补 —— 观测、提议、
-// 执行必须吃同一个字符串,隐式补后缀就会变成"观测 A、实际改 B"。
+// core's normalizeTimerName appends .timer implicitly; the plugin must not do the same —
+// observation, proposal, and execution must consume the same string, and implicit suffixing
+// would "observe A while changing B".
 func normalizeTimerName(name string) (string, error) {
 	if name == "" || !unitNamePattern.MatchString(name) {
 		return "", fmt.Errorf("timer 名非法: %q(仅允许字母数字与 _ . @ -)", name)
@@ -246,7 +252,7 @@ func normalizeTimerName(name string) (string, error) {
 	return name, nil
 }
 
-// normalizeContainerName 是容器名门,正则与 core 的 podmanNamePattern 逐字一致。
+// normalizeContainerName is the container name gate; its regex matches core's podmanNamePattern verbatim.
 func normalizeContainerName(name string) (string, error) {
 	if name == "" || !containerNamePattern.MatchString(name) {
 		return "", fmt.Errorf("容器名非法: %q(仅允许字母数字与 _ . @ -)", name)

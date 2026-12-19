@@ -1,5 +1,6 @@
-// config.go —— 启动期配置:档位表 + 危险名单。两者各读一次,运行期不再重读
-// (档位表改动的生效边界就是进程重启,避免同一进程内规则前后不一致)。
+// config.go — startup config: tier table + high-risk list. Both are read once and not re-read
+// at runtime (tier-table changes take effect at process restart, avoiding inconsistent rules
+// within one process).
 package main
 
 import (
@@ -12,12 +13,13 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// loadRuntime 读档位表与危险名单并合流。两者都是必需输入:任一不可用 ⇒ error,
-// 调用方以退出码 2 拒启。
+// loadRuntime reads the tier table and high-risk list and merges them. Both are required
+// inputs: either unavailable ⇒ error, and the caller refuses startup with exit code 2.
 //
-// 危险名单不能降级成"只告警":缺名单时出厂预设会把一个 enabled && !running 的
-// 高危单元(如 sshd.service)判成 auto,AI 就在"名单读不到"的机器上自主变更了,
-// 而客户端只看得到一条 stderr —— 拒启是唯一不留这条缝的形态。
+// The high-risk list cannot degrade to "warn only": without it the factory presets classify
+// an enabled && !running high-risk unit (e.g. sshd.service) as auto, and the AI would make
+// autonomous changes on a machine whose list was unreadable while the client only sees a
+// stderr line — refusing startup is the only design without that gap.
 func loadRuntime(stderr io.Writer) (*autonomy.Config, error) {
 	cfg, err := autonomy.LoadConfigured()
 	switch {
@@ -31,20 +33,22 @@ func loadRuntime(stderr io.Writer) (*autonomy.Config, error) {
 
 	p, perr := policy.Load(policyPath())
 	if perr != nil {
-		// 先落 stderr:拒绝启动是这条边唯一的人工可见信号,措辞要能直接指向裁决。
+		// Emit to stderr first: refusing startup is the only human-visible signal on this path, so the wording must point directly at the decision.
 		fmt.Fprintf(stderr, "%s: 危险名单不可用 ⇒ 拒绝启动(AI 不得在缺名单时自主变更): %v\n", serverName, perr)
 		return nil, fmt.Errorf("危险名单不可用: %w", perr)
 	}
-	// 审计与判定同读一份策略:同一身份分裂写进多条链会让 verify 必判断链。
+	// Audit and classification read the same policy: one identity split across multiple chains would make verify fail.
 	policyAuditLogPath = p.Audit.LogPath
-	// [fleet].high_risk_services 与档位表 deny_names 同一语义(裸名前缀),
-	// 合流后由 Classify 的第一道闸门统一处理。
+	// [fleet].high_risk_services has the same semantics as the tier table's deny_names
+	// (bare-name prefix); after merging, Classify's first gate handles both uniformly.
 	cfg.DenyNames = append(cfg.DenyNames, p.Fleet.HighRiskServices...)
 	return cfg, nil
 }
 
-// policyPath 只认显式注入口与镜像内生产路径,不做 cwd 回溯:危险名单决定
-// 「哪些对象 AI 永远不能自主动」,不能因为当前目录恰好有个测试策略文件就变。
+// policyPath accepts only an explicit injection point and the in-image production path; no
+// cwd fallback — the high-risk list decides "which objects the AI may never change
+// autonomously" and must not change because the current directory happens to contain a test
+// policy file.
 func policyPath() string {
 	if p := os.Getenv(policy.EnvPolicyPath); p != "" {
 		return p

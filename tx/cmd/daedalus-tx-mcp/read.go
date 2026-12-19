@@ -1,9 +1,10 @@
-// read.go —— 只读面:tx_status / tx_list / tx_pending。
+// read.go — read-only surface: tx_status / tx_list / tx_pending.
 //
-// 三者都只观测既有事实:tx_status 经 core CLI 的 status 子命令读单条 journal,
-// tx_list 直接枚举 journal 目录,tx_pending 直接枚举待办目录。唯一的写是审计链
-// (每次调用留证据);待办目录绝不写入 —— AI 能读到自己出过的待办,但"批准"
-// 只能由人经 root 侧的命令做。
+// All three observe existing facts only: tx_status reads one journal through the core CLI
+// status subcommand, tx_list enumerates the journal directory directly, tx_pending enumerates
+// the pending directory directly. The only write is the audit chain (evidence for each call);
+// the pending directory is never written — the AI can read pending records it emitted, but
+// "approval" can only be done by a human via root-side commands.
 package main
 
 import (
@@ -22,26 +23,26 @@ import (
 )
 
 const (
-	// 工具名与 manifest.tools 逐字一致,同时是审计链里的 tool 字段。
+	// Tool names match manifest.tools verbatim and are the tool field in the audit chain.
 	toolStatus  = "tx_status"
 	toolList    = "tx_list"
 	toolPending = "tx_pending"
 
-	// codeInvalidTxID:tx-id 未过形状门,触碰 CLI/文件系统之前就拒绝。
+	// codeInvalidTxID: tx-id failed the shape gate, rejected before touching the CLI/filesystem.
 	codeInvalidTxID = "invalid_tx_id"
-	// codePendingUnreadable:待办目录或文件读不了 / 形状不全是异常信号。
+	// codePendingUnreadable: pending dir/files unreadable or malformed is an anomaly signal.
 	codePendingUnreadable = "pending_unreadable"
-	// codeInvalidLimit:limit 为负数没有语义,不猜意图。
+	// codeInvalidLimit: negative limit has no meaning, do not guess intent.
 	codeInvalidLimit = "invalid_limit"
 
-	// maxJournalFileBytes 给单份 journal 设上限:读侧不按写入方自称的大小整份读入。
+	// maxJournalFileBytes caps one journal: the read side does not read whatever size the writer claims.
 	maxJournalFileBytes = 1 << 20
-	// maxPendingFileBytes 与批准记录的读侧上限同量级。
+	// maxPendingFileBytes is on the same order as the approval-record read cap.
 	maxPendingFileBytes = 64 << 10
 )
 
-// txStatusSet 是 core 事务状态全集。journal 里的 status 表外即视为损坏:
-// 展示一个客户端不认识的 state 只会让上游误判。
+// txStatusSet is the full set of core transaction states. A journal status outside it is
+// treated as corrupt: showing a state the client does not recognize would only mislead upstream.
 var txStatusSet = map[string]bool{
 	"proposed":    true,
 	"applying":    true,
@@ -54,7 +55,7 @@ type statusIn struct {
 	TxID string `json:"tx_id"`
 }
 
-// statusView 是 tx_status 的应答:只透传核心三键,不把整份 journal 原样抛给客户端。
+// statusView is the tx_status response: only forwards the three core keys instead of throwing the whole journal at the client.
 type statusView struct {
 	TxID  string            `json:"tx_id"`
 	State string            `json:"state"`
@@ -62,7 +63,7 @@ type statusView struct {
 }
 
 type listIn struct {
-	// Limit 为 0 表示不截断;负数无意义,直接拒绝。
+	// Limit 0 means no truncation; negative has no meaning and is rejected.
 	Limit int `json:"limit"`
 }
 
@@ -83,8 +84,8 @@ type pendingItem struct {
 	DesiredState string   `json:"desired_state"`
 	Scope        string   `json:"scope"`
 	Argv         []string `json:"argv"`
-	// ArgvSHA256 是读侧现算的指纹:待办文件里没有这个键,人抄给 approve 的
-	// --expect-sha256 就是这里给出的值。
+	// ArgvSHA256 is the fingerprint computed on the read side: pending files lack this key;
+	// the value humans copy into approve's --expect-sha256 is what is shown here.
 	ArgvSHA256 string `json:"argv_sha256"`
 	Reason     string `json:"reason"`
 	CreatedAt  string `json:"created_at"`
@@ -95,7 +96,7 @@ type pendingView struct {
 	Items []pendingItem `json:"items"`
 }
 
-// journalDoc 是 core CLI status 输出的核心字段(Transaction 的超集)。
+// journalDoc is the core field set from core CLI status output (a superset of Transaction).
 type journalDoc struct {
 	ID        string            `json:"id"`
 	Status    string            `json:"status"`
@@ -103,8 +104,9 @@ type journalDoc struct {
 	Steps     []json.RawMessage `json:"steps"`
 }
 
-// readJournal 经 core CLI 读单条 journal。CLI 的 stdout 也按内容 id 复核:
-// 一个不合格的文档被当成目标事务,后续回滚就会作用到别的东西上。
+// readJournal reads one journal through the core CLI. CLI stdout is also re-checked against
+// the content id: a malformed document treated as the target transaction would make
+// subsequent rollback act on something else.
 func readJournal(txID string) (journalDoc, *structuredError) {
 	stdout, stderrText, rc, err := runTx("status", txID)
 	if err != nil {
@@ -138,7 +140,7 @@ func readJournal(txID string) (journalDoc, *structuredError) {
 	return doc, nil
 }
 
-// txStatus 读一条事务并只回核心字段。所有失败都在触碰 CLI 之前尽量拦掉。
+// txStatus reads one transaction and returns only core fields. All failures are stopped before touching the CLI where possible.
 func txStatus(in statusIn) (statusView, *structuredError) {
 	args := map[string]any{"tx_id": in.TxID}
 	if !txIDPattern.MatchString(in.TxID) {
@@ -160,8 +162,9 @@ func txStatus(in statusIn) (statusView, *structuredError) {
 	return statusView{TxID: doc.ID, State: doc.Status, Steps: doc.Steps}, nil
 }
 
-// txList 直接枚举 journal 目录:文件名必须同时是合法 tx-id,内容 id 必须与文件名
-// 一致,形状坏掉就整批报错 —— 静默跳过一条等于向客户端隐瞒一次事务。
+// txList enumerates the journal directory directly: filenames must be valid tx-ids and the
+// content id must match the filename; a malformed entry fails the whole batch — silently
+// skipping one would hide a transaction from the client.
 func txList(in listIn) (listView, *structuredError) {
 	args := map[string]any{"limit": in.Limit}
 	if in.Limit < 0 {
@@ -190,7 +193,7 @@ func txList(in listIn) (listView, *structuredError) {
 		}
 		id := strings.TrimSuffix(name, ".json")
 		if !txIDPattern.MatchString(id) {
-			// 杂散文件不是 journal,不参与枚举也不算错(与 core 的 List 同纪律)。
+			// Stray files are not journals and do not participate in enumeration or count as errors (same discipline as core's List).
 			continue
 		}
 		item, err := loadJournalItem(filepath.Join(root, name), id)
@@ -202,7 +205,7 @@ func txList(in listIn) (listView, *structuredError) {
 		items = append(items, item)
 	}
 
-	// 最近 N 条:时间倒序;同一时刻按 id 倒序,保证输出全序可复现。
+	// Most recent N: time descending; ties by id descending to guarantee a reproducible total order.
 	sort.Slice(items, func(i, j int) bool {
 		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
 			return items[i].CreatedAt.After(items[j].CreatedAt)
@@ -217,14 +220,14 @@ func txList(in listIn) (listView, *structuredError) {
 	return listView{Items: items}, nil
 }
 
-// loadJournalItem 读一份 journal 的展示字段。读侧独立复核文件名/内容 id 一致性,
-// 不把 core 的校验当成本地保证。
+// loadJournalItem reads display fields of one journal. The read side independently re-checks
+// filename/content id consistency, not trusting core's validation as a local guarantee.
 func loadJournalItem(path, id string) (listItem, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return listItem{}, fmt.Errorf("读取 journal %s 失败: %v", path, err)
 	}
-	// 符号链接可以把"读 journal"变成"读任意文件",目录又对写入方开放,必须拒。
+	// Symlinks could turn "read a journal" into "read any file", and the dir is writable by writers, so reject.
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return listItem{}, fmt.Errorf("journal %s 是符号链接,拒绝", path)
 	}
@@ -260,14 +263,15 @@ func loadJournalItem(path, id string) (listItem, error) {
 	return listItem{TxID: doc.ID, State: doc.Status, CreatedAt: doc.CreatedAt}, nil
 }
 
-// txPending 只列执行者自己那份待办目录里的 *.json:待办按人分目录(0700),
-// 别人的待办在这里既读不到也不该读。并按线上契约原样透出字段(argv 是指纹的
-// 来源,空 argv 的待办无法被人核对,按损坏处理)。全程零写入。
+// txPending lists only *.json in the executor's own pending dir: pending records are per-user
+// (0700), so another user's pending records are neither readable nor should be read here.
+// Fields are passed through per wire contract (argv is the fingerprint source; a pending
+// record with empty argv cannot be verified by a human, so treat it as corrupt). Zero writes throughout.
 func txPending() (pendingView, *structuredError) {
 	dir := pendingDirFor(executorUID)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		// 全新机器还没出过待办:空列表,不是错误。
+		// A fresh machine has never produced a pending record: empty list, not an error.
 		recordAudit(toolPending, "success", map[string]any{"count": 0}, nil)
 		return pendingView{Items: []pendingItem{}}, nil
 	}
@@ -294,7 +298,7 @@ func txPending() (pendingView, *structuredError) {
 		entriesWithTimes = append(entriesWithTimes, entryWithTime{item: item, created: createdAt})
 	}
 
-	// 最近的待办排前面;同刻按 id 升序,输出全序可复现。
+	// Most recent pending first; ties by id ascending to guarantee a reproducible total order.
 	sort.Slice(entriesWithTimes, func(i, j int) bool {
 		if !entriesWithTimes[i].created.Equal(entriesWithTimes[j].created) {
 			return entriesWithTimes[i].created.After(entriesWithTimes[j].created)
@@ -309,9 +313,10 @@ func txPending() (pendingView, *structuredError) {
 	return pendingView{Items: items}, nil
 }
 
-// loadPendingItem 读一份待办并复核形状。文件名即 id:内容与文件名对不上时
-// 无法判断人批准的是哪一条,只能按损坏处理(fail-closed)。解析走 SDK 的严格
-// 版本:待办目录对本人可写,宽松解析就是给伪造留门。
+// loadPendingItem reads one pending record and re-checks its shape. Filename is the id: when
+// content and filename disagree there is no way to tell which record a human approved, so
+// treat it as corrupt (fail-closed). Parse with the SDK's strict version: the pending dir is
+// writable by its owner, and lenient parsing opens the door to forgery.
 func loadPendingItem(path, id string) (pendingItem, time.Time, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {

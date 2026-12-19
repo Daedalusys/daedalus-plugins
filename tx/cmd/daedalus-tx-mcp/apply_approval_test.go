@@ -1,14 +1,18 @@
 package main
 
-// apply_approval_test.go —— 批准的两道门:批给谁、能用几次。
+// apply_approval_test.go — the two approval gates: who it was approved for, and how many
+// times it can be used.
 //
-// 指纹挡的是"批的与跑的不是同一条命令",请求者挡的是"批的不是你的请求"。少了
-// 后一道,别人在同一 id 上放的待办被批之后,本人指纹对得上就执行了 —— 批准成了
-// 一条无主的 argv。第三道是消费标记:一份批准只能用一次,重放必须与"改了命令"
-// 分得开,否则客户端不知道该怎么补救。
+// The fingerprint blocks "approved command ≠ executed command", and the requester check
+// blocks "approved, but not your request". Without the latter, someone else's pending record
+// on the same id could be approved and executed here on a matching fingerprint — the approval
+// becoming an ownerless argv. The third gate is the consumption marker: an approval is
+// single-use, and replay must be distinguishable from "command changed", else clients cannot
+// know how to recover.
 //
-// 非 root 测试进程造不出"别人的目录/别人的请求",所以两处越权都用身份错位复现:
-// 执行者换一个 uid,而磁盘上的属主/批准记录里的请求者仍是原身份。
+// A non-root test process cannot create "someone else's directory/request", so both
+// privilege cases are reproduced by identity mismatch: swap the executor uid while the
+// on-disk owner / requester in the approval record stays the original identity.
 
 import (
 	"encoding/json"
@@ -21,7 +25,7 @@ import (
 	"time"
 )
 
-// pendingFromApply 走一次 tx_apply 拿到确定性的待办 id(AI 出待办那一步)。
+// pendingFromApply runs one tx_apply to get a deterministic pending id (the AI-emits-pending step).
 func pendingFromApply(t *testing.T) string {
 	t.Helper()
 	_, rej := txApply(defaultConfig(), applyIn{Kind: "service", Name: "demo.service", DesiredState: "started"})
@@ -31,8 +35,8 @@ func pendingFromApply(t *testing.T) string {
 	return rej.PendingID
 }
 
-// writeApprovalRecord 落一条批准记录,请求者 uid 由调用方指定 —— 它决定"批给谁",
-// 其余形状与 daedalus-tx approve 逐字一致。
+// writeApprovalRecord writes one approval record with the requester uid chosen by the caller —
+// that decides "approved for whom"; the rest of the shape matches daedalus-tx approve verbatim.
 func writeApprovalRecord(t *testing.T, dir, id, argvSHA string, requestedByUID uint32, approvedAt time.Time) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -56,16 +60,17 @@ func writeApprovalRecord(t *testing.T, dir, id, argvSHA string, requestedByUID u
 	return path
 }
 
-// 批给别人的批准不能执行:即使 argv 逐字相同、指纹对得上。
-// 这条门独立于指纹 —— 指纹能挡住"改了命令",挡不住"命令一样但不是批给你的"。
+// An approval for someone else must not execute: even when argv is verbatim identical and the
+// fingerprint matches. This gate is independent of the fingerprint — the fingerprint stops
+// "command changed", not "same command but not approved for you".
 func TestApprovalForOtherUserRejected(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	argv := []string{"systemctl", "--user", "start", "demo.service"}
 	pendingID := pendingFromApply(t)
-	// 批准记录批的是另一个执行者的请求,而本次执行者是测试身份。
+	// The approval record is for another executor's request, while this executor is the test identity.
 	writeApprovalRecord(t, f.approvals, pendingID, testArgvSHA256(argv), executorUID+1, time.Now())
-	// 先清掉这份待办:"没被批过"的请求再来一次会重新落盘,正好用来证明下面
-	// 这条拒绝没有退化成"重新出待办"。
+	// Remove this pending record first: a request with "never approved" writes it to disk
+	// again, which proves the rejection below did not degrade into "emit a new pending".
 	if err := os.Remove(filepath.Join(userPendingDir(f.pending), pendingID+".json")); err != nil {
 		t.Fatal(err)
 	}
@@ -74,12 +79,12 @@ func TestApprovalForOtherUserRejected(t *testing.T) {
 	if rej == nil || rej.Error != codeApprovalForOtherUser {
 		t.Fatalf("期望 %s, 收到 %+v", codeApprovalForOtherUser, rej)
 	}
-	// 拒绝理由必须点明批的是谁:审批的人与 agent 都要看出"这不是我的"。
+	// The rejection reason must name who it was approved for: both the approver and the agent must see "this is not mine".
 	if !strings.Contains(rej.Detail, "不是你的") {
 		t.Fatalf("理由应点明请求者不是本人: %q", rej.Detail)
 	}
 	requireNoChanges(t, readCalls(t, f.calls))
-	// 别人被批过 = 本人还没被批过:不许退化成"重新出待办",也不许烧掉消费标记。
+	// Someone else was approved = you have not been approved: must not degenerate into "emit a new pending", nor burn the consumption marker.
 	requireNoPending(t, f.pending)
 	if entries, err := os.ReadDir(consumedDirFor(executorUID)); err == nil && len(entries) != 0 {
 		t.Fatalf("请求者不符不该消费批准: %v", entries)
@@ -91,8 +96,8 @@ func TestApprovalForOtherUserRejected(t *testing.T) {
 	}
 }
 
-// uid 0 是 root 本人,不是"未指定":执行者是 root 时,requested_by_uid=0 的批准
-// 必须放行到后续判定,而不是被当成坏记录。
+// uid 0 is root itself, not "unspecified": when the executor is root, an approval with
+// requested_by_uid=0 must pass to later checks, not be treated as a bad record.
 func TestApprovalRootIsRequesterNotUnspecified(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	argv := []string{"systemctl", "--user", "start", "demo.service"}
@@ -109,8 +114,8 @@ func TestApprovalRootIsRequesterNotUnspecified(t *testing.T) {
 	}
 }
 
-// 缺 requested_by_uid 的批准记录在解析阶段就被拒:缺失不等于 root,
-// 否则所有"没写请求者"的记录都会对 root 的 agent 生效。
+// An approval record missing requested_by_uid is rejected at parse time: missing does not
+// mean root, otherwise every "no requester" record would apply to root's agent.
 func TestApprovalMissingRequesterRejected(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	argv := []string{"systemctl", "--user", "start", "demo.service"}
@@ -141,7 +146,7 @@ func TestApprovalMissingRequesterRejected(t *testing.T) {
 		t.Fatalf("错误串应点明缺 requested_by_uid: %v", lerr)
 	}
 
-	// 走完整路径:一次都不许执行,也不许把"坏记录"读成"没有批准"。
+	// Run the full path: must not execute once, nor read a "bad record" as "no approval".
 	_, rej := txApply(defaultConfig(), applyIn{Kind: "service", Name: "demo.service", DesiredState: "started"})
 	if rej == nil || rej.Error != codeApprovalUntrusted {
 		t.Fatalf("期望 %s, 收到 %+v", codeApprovalUntrusted, rej)
@@ -149,8 +154,8 @@ func TestApprovalMissingRequesterRejected(t *testing.T) {
 	requireNoChanges(t, readCalls(t, f.calls))
 }
 
-// 同一份批准第二次用 ⇒ approval_consumed,且两次之间 argv 完全一致:
-// 这样拒绝理由是"用过了",不是"改了命令"(那是 approval_mismatch)。
+// Second use of the same approval ⇒ approval_consumed, with argv identical between the two
+// calls: the reason is "already used", not "changed command" (that is approval_mismatch).
 func TestApprovalConsumedOnSecondUse(t *testing.T) {
 	f := newApplyFixture(t, obsUnknown)
 	argv := []string{"systemctl", "--user", "start", "demo.service"}
@@ -172,7 +177,7 @@ func TestApprovalConsumedOnSecondUse(t *testing.T) {
 	if rej == nil || rej.Error != codeApprovalConsumed {
 		t.Fatalf("期望 %s, 收到 %+v", codeApprovalConsumed, rej)
 	}
-	// 重放不许执行第二次:一次性是"占住即烧掉",不是"再看一眼指纹"。
+	// Replay must not execute a second time: single-use is "claim then burn", not "look at the fingerprint again".
 	if got := appliedIn(t, readCalls(t, f.calls)); got != 1 {
 		t.Fatalf("重放又执行了一次: apply 共 %d 次", got)
 	}
@@ -183,7 +188,7 @@ func TestApprovalConsumedOnSecondUse(t *testing.T) {
 	}
 }
 
-// O_EXCL 是这条机制的原子性来源:并发两次占同一份批准,必须恰好一次成功。
+// O_EXCL is the atomicity source of this mechanism: two concurrent claims on the same approval must succeed exactly once.
 func TestClaimApprovalAtomic(t *testing.T) {
 	newApplyFixture(t, obsUnknown)
 	const id = "p-0123456789abcdef"
@@ -216,11 +221,11 @@ func TestClaimApprovalAtomic(t *testing.T) {
 	}
 }
 
-// 消费目录属主不是自己 ⇒ fail-closed,且不许接管、不许 chmod:
-// 别人的目录里放什么标记由别人说了算,那就在这里谈"用过了/没用过"。
+// Consumed dir owned by someone else ⇒ fail closed, and no taking over or chmod: what markers
+// live in another user's dir is up to them, so "used / unused" cannot be decided there.
 func TestConsumedDirForeignOwnerFailsClosed(t *testing.T) {
 	newApplyFixture(t, obsUnknown)
-	// 换个执行者身份:目录由当前身份建,对新的执行者来说就是"别人的目录"。
+	// Swap the executor identity: the dir is created by the current identity, so it is "someone else's dir" to the new executor.
 	swapExecutor(t, executorUID+1)
 	dir := consumedDirFor(executorUID)
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -252,7 +257,7 @@ func TestConsumedDirForeignOwnerFailsClosed(t *testing.T) {
 	if afterInfo.Mode().Perm() != beforeInfo.Mode().Perm() {
 		t.Fatalf("消费目录模式被改动了: %o → %o", beforeInfo.Mode().Perm(), afterInfo.Mode().Perm())
 	}
-	// 也不许把标记写到别处去"绕过"这个目录。
+	// Also must not write the marker elsewhere to "bypass" this dir.
 	entries, err := os.ReadDir(filepath.Dir(dir))
 	if err != nil {
 		t.Fatal(err)
@@ -262,11 +267,11 @@ func TestConsumedDirForeignOwnerFailsClosed(t *testing.T) {
 	}
 }
 
-// ownerOf 在 apply_pending_test.go 里定义;这里只用它读属主/模式,
-// 顺便保证两处夹具的"属主"取法一致。
+// ownerOf is defined in apply_pending_test.go; this only uses it to read owner/mode, also
+// keeping the fixture's owner lookup consistent across both files.
 
-// 目录已存在的普通文件挡住消费目录 ⇒ claimApproval 失败(fail-closed),
-// 不是"没消费过所以放行"。
+// A regular file blocking the consumed dir path ⇒ claimApproval fails (fail-closed), not
+// "never consumed so allow".
 func TestClaimApprovalRejectsNonDirectoryConsumedPath(t *testing.T) {
 	newApplyFixture(t, obsUnknown)
 	dir := consumedDirFor(executorUID)
@@ -276,7 +281,7 @@ func TestClaimApprovalRejectsNonDirectoryConsumedPath(t *testing.T) {
 	if err := claimApproval("p-0123456789abcdef"); err == nil {
 		t.Fatal("消费路径不是目录时必须 fail-closed")
 	}
-	// 修好之后能正常占住:失败不留下任何"已消费"的假象。
+	// After the fix claiming works normally: failure leaves no "consumed" illusion.
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -285,8 +290,8 @@ func TestClaimApprovalRejectsNonDirectoryConsumedPath(t *testing.T) {
 	}
 }
 
-// 消费标记目录的属主核对走的是同一套 ensureUserDir:新目录必须是当前执行者
-// 的,且是 0700。
+// Ownership checking of the consumption-marker dir uses the same ensureUserDir: a new dir
+// must belong to the current executor and be 0700.
 func TestClaimApprovalCreatesOwnedPrivateDir(t *testing.T) {
 	newApplyFixture(t, obsUnknown)
 	if err := claimApproval("p-0123456789abcdef"); err != nil {

@@ -1,13 +1,16 @@
 package main
 
-// apply_pending_test.go —— 待办按人分目录:写进自己的目录,属主不对就 fail-closed。
+// apply_pending_test.go — pending records are per-user directories: written into your own
+// dir, fail-closed on owner mismatch.
 //
-// 待办里是本人要执行的 argv。所有本地用户共用一个 1777 目录时,别人读得到、
-// 也抢建得了同名文件(粘滞位只挡删除/改名,不挡"我先建一个")。按人分目录
-// 并在用之前核对属主,这两条都不再成立。
+// Pending holds the argv the user will execute. With all local users sharing one 1777 dir,
+// others can read it and race to create the same filename (the sticky bit only blocks
+// deletion/rename, not "I create it first"). Per-user dirs plus ownership verification before
+// use close both holes.
 //
-// 非 root 测试进程造不出"别人的目录"(chown 需要特权),所以"属主不符"一律
-// 用 uid 参数与真实属主的错位来复现:目录是当前身份建的,而要求的是另一个 uid。
+// A non-root test process cannot create "someone else's directory" (chown needs privilege),
+// so "owner mismatch" is always reproduced by mismatching the uid argument against the real
+// owner: the dir is created by the current identity, while another uid is required.
 
 import (
 	"os"
@@ -21,8 +24,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pending"
 )
 
-// samplePending 造一份形态合法的待办:落盘用例只关心"写到了哪里",内容由
-// SDK 的契约约束,这里不重复它的严格性用例。
+// samplePending builds a shape-valid pending record: the write tests only care about "where
+// it was written", content is constrained by the SDK contract, and its strictness cases are
+// not duplicated here.
 func samplePending() pending.Pending {
 	now := time.Now().UTC().Truncate(time.Second)
 	return pending.Pending{
@@ -38,18 +42,19 @@ func samplePending() pending.Pending {
 	}
 }
 
-// uidDirName 是 <根> 下某个执行者的子目录名,与生产口径一致:uid 的十进制串。
+// uidDirName is a given executor's subdir name under <root>, matching production: decimal uid.
 func uidDirName(uid uint32) string {
 	return strconv.FormatUint(uint64(uid), 10)
 }
 
-// userPendingDir 只算路径不建目录:待办目录由被测的写入路径自己建,
-// 夹具提前建好就测不到"不存在 ⇒ 建 0700"这条分支了。
+// userPendingDir only computes the path and does not create the dir: the pending dir is
+// created by the write path under test, and pre-creating it would make the "absent ⇒ create
+// 0700" branch untestable.
 func userPendingDir(root string) string {
 	return filepath.Join(root, uidDirName(executorUID))
 }
 
-// ownerOf 取路径的 stat 属主 uid,判定不了就直接失败。
+// ownerOf returns the stat owner uid of path, failing the test if it cannot be determined.
 func ownerOf(t *testing.T, path string) uint32 {
 	t.Helper()
 	fi, err := os.Lstat(path)
@@ -63,8 +68,9 @@ func ownerOf(t *testing.T, path string) uint32 {
 	return stat.Uid
 }
 
-// 待办必须落在 <根>/<执行者 uid>/<id>.json,目录由写入路径建出来且是 0700、
-// 属主是执行者自己 —— 这三条同时成立,才谈得上"别人读不到也塞不进"。
+// Pending must land at <root>/<executor uid>/<id>.json, the dir must be created by the write
+// path as 0700, and owned by the executor — all three together make "others cannot read or
+// inject".
 func TestWritePendingGoesToUserDir(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(envPendingDir, root)
@@ -91,7 +97,7 @@ func TestWritePendingGoesToUserDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("待办未落在 %s: %v", path, err)
 	}
-	// 文件权限与今天一致:同机 root 与本人可读。
+	// File mode matches today: readable by root and the user on the same machine.
 	if fi, err := os.Lstat(path); err != nil {
 		t.Fatal(err)
 	} else if perm := fi.Mode().Perm(); perm != 0o644 {
@@ -106,17 +112,18 @@ func TestWritePendingGoesToUserDir(t *testing.T) {
 		t.Fatalf("落盘的待办 = %+v, 期望 %+v", parsed, doc)
 	}
 
-	// 根目录里不许再出现直落的待办文件:那些文件对同机所有用户可读。
+	// No flat pending files may appear in the root dir: such files are readable by all local users.
 	if _, err := os.Lstat(filepath.Join(root, doc.ID+".json")); !os.IsNotExist(err) {
 		t.Fatalf("待办落在了根目录(stat err=%v)", err)
 	}
 }
 
-// 目录已存在但属主不是要求的那个人 ⇒ 拒绝,且不许接管、不许 chmod:
-// 别人拥有的目录里,别人随时能塞文件,"这份待办是本人出的"就不再成立。
+// Dir exists but owner is not the required user ⇒ reject, and no taking over or chmod: in a
+// dir owned by someone else they can inject files at will, so "this pending came from you"
+// no longer holds.
 func TestEnsureUserDirFailsClosedOnForeignOwner(t *testing.T) {
 	root := t.TempDir()
-	// 目录由当前身份建;随后要求它属于另一个 uid —— 这就是"别人的目录"的复现。
+	// The dir is created by the current identity; then it is required to belong to another uid — reproducing "someone else's dir".
 	foreign := filepath.Join(root, uidDirName(uint32(os.Geteuid())+1))
 	if err := os.Mkdir(foreign, 0o700); err != nil {
 		t.Fatal(err)
@@ -131,7 +138,7 @@ func TestEnsureUserDirFailsClosedOnForeignOwner(t *testing.T) {
 	if err == nil {
 		t.Fatal("属主不符必须 fail-closed")
 	}
-	// 错误串要给出可照抄的处置:管理员删掉目录后重试。
+	// The error string must give a copy-pasteable remedy: administrator deletes the dir and retries.
 	if !strings.Contains(err.Error(), "sudo rm -rf "+foreign) {
 		t.Fatalf("错误串应给出处置步骤: %v", err)
 	}
@@ -148,11 +155,11 @@ func TestEnsureUserDirFailsClosedOnForeignOwner(t *testing.T) {
 	}
 }
 
-// 同一个前提走到 writePending:必须失败,不许"换个地方静默写下去"。
+// The same premise through writePending: must fail, and must not silently write somewhere else.
 func TestWritePendingFailsWhenUserDirForeign(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(envPendingDir, root)
-	// 换个执行者身份,让 <根>/<该 uid> 成为"别人的目录"(目录由当前身份建)。
+	// Swap executor identity so <root>/<that uid> is "someone else's dir" (created by the current identity).
 	swapExecutor(t, executorUID+1)
 	dir := userPendingDir(root)
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -170,7 +177,7 @@ func TestWritePendingFailsWhenUserDirForeign(t *testing.T) {
 	if _, statErr := os.Lstat(filepath.Join(dir, doc.ID+".json")); !os.IsNotExist(statErr) {
 		t.Fatalf("待办被静默写进了别人的目录(stat err=%v)", statErr)
 	}
-	// 也不许退回根目录去写。
+	// Must not fall back to writing into the root dir either.
 	if _, statErr := os.Lstat(filepath.Join(root, doc.ID+".json")); !os.IsNotExist(statErr) {
 		t.Fatalf("待办被静默写到了根目录(stat err=%v)", statErr)
 	}
