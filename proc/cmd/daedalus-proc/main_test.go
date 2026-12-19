@@ -1,5 +1,7 @@
-// proc 服务器 MCP 会话层测试:握手工具集、五工具端到端调用与错误面。
-// 数据源经 DAEDALUS_PROC_ROOT 指向伪 /proc 夹具,测试零触碰真实 /proc。
+// MCP session-layer tests for the proc server: handshake tool set,
+// end-to-end calls for all five tools, and the error surface. The data source
+// is pointed at the fake /proc fixture via DAEDALUS_PROC_ROOT, so tests never
+// touch real /proc.
 package main
 
 import (
@@ -18,8 +20,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// TestMain 把审计链指向临时文件:五工具现在各自落一条审计条目,
-// 不指定落点会尝试写默认 /var/log 并产生无关警告噪声。
+// TestMain points the audit chain at a temp file: all five tools write an
+// audit entry each, and without a target they would try the default /var/log
+// and emit unrelated warning noise.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-proc-audit-main-*")
 	if err != nil {
@@ -32,8 +35,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// connectSession 建立内存内 MCP 会话(同 cmd/daedalus-pkg 实证形态),
-// 并在测试结束时校验会话与服务器均干净退出。
+// connectSession creates an in-memory MCP session (matching cmd/daedalus-pkg)
+// and checks at cleanup that both session and server exit cleanly.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -60,7 +63,7 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callProc 调用工具并返回原始文本与 isError 标记。
+// callProc calls a tool and returns the raw text plus the isError flag.
 func callProc(t *testing.T, session *mcp.ClientSession, ctx context.Context,
 	tool string, args map[string]any) (string, bool) {
 	t.Helper()
@@ -184,8 +187,8 @@ func TestProcCgroupE2E(t *testing.T) {
 	}
 }
 
-// TestProcErrorSurface 错误面钉死:参数校验与根不可读的报错形态
-// (isError + "Error executing tool <name>: " 前缀)。
+// TestProcErrorSurface pins the error shapes for argument validation and an
+// unreadable root (isError + "Error executing tool <name>: " prefix).
 func TestProcErrorSurface(t *testing.T) {
 	t.Setenv(EnvProcRoot, makeProcFixture(t))
 	session, ctx := connectSession(t)

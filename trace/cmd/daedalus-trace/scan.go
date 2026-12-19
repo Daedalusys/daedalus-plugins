@@ -1,7 +1,9 @@
-// audit.jsonl 只读回放扫描:路径解析(env → 系统 → $HOME)、逐行流式解析
-// (audit.ParseValue)、过滤(session/tool/tx/时间界)与行号游标分页。
-// 视图层对损坏行**宽容跳过**(完整性校验是 audit.Verify 的职责,视图不抢);
-// 本文件零写入、零 exec。
+// Read-only replay scan of audit.jsonl: path resolution (env → system →
+// $HOME), line-by-line streaming parse (audit.ParseValue), filtering
+// (session/tool/tx/time bounds), and line-number cursor pagination. The view
+// layer tolerates and skips corrupt lines (integrity verification belongs to
+// audit.Verify; the view does not take it over); this file has zero writes and
+// zero exec.
 package main
 
 import (
@@ -16,23 +18,27 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// 审计日志路径解析链常量:env 覆盖复用 SDK 的 audit.EnvLogPath;
-// 系统路径与 SDK 的私有默认值逐字同源(SDK 未导出常量,只导出 DefaultLogPath)。
+// Audit log path resolution-chain constants: env override reuses the SDK's
+// audit.EnvLogPath; the system and home paths match the SDK's private defaults
+// verbatim (the SDK exports DefaultLogPath, not the constants).
 const (
 	systemAuditLogPath = "/var/log/daedalus/audit.jsonl"
 	homeAuditLogRel    = ".local/share/daedalus/audit.jsonl"
 )
 
-// ErrNoUsableAuditLog 表示 env/系统/$HOME 三候选没有一个可读——显式报错,
-// 绝不回落到不存在的路径上静默返回空视图。
+// ErrNoUsableAuditLog means none of the env/system/$HOME candidates is
+// readable — report explicitly, never silently fall back to a nonexistent path
+// and return an empty view.
 var ErrNoUsableAuditLog = errors.New("trace: 无可读审计日志(env/系统/$HOME 均不可用)")
 
-// resolveAuditLog 解析只读视图的数据源:
-//  1. DAEDALUS_AUDIT_LOG_PATH 存在 → 直接采用(与 SDK DefaultLogPath 同语义),
-//     但必须可读,不可读即报错(误配置不静默降级);
-//  2. 系统路径 /var/log/daedalus/audit.jsonl 可读 → 采用;
-//  3. $HOME/.local/share/daedalus/audit.jsonl 可读 → 采用(用户态 fallback);
-//  4. 全部不可用 → ErrNoUsableAuditLog。
+// resolveAuditLog resolves the data source for read-only views:
+//  1. DAEDALUS_AUDIT_LOG_PATH set → use it directly (same semantics as SDK
+//     DefaultLogPath), but it must be readable; unreadable is an error
+//     (misconfiguration never degrades silently);
+//  2. system path /var/log/daedalus/audit.jsonl readable → use it;
+//  3. $HOME/.local/share/daedalus/audit.jsonl readable → use it (user-level
+//     fallback);
+//  4. none available → ErrNoUsableAuditLog.
 func resolveAuditLog() (string, error) {
 	if v := os.Getenv(audit.EnvLogPath); v != "" {
 		if usableAuditLog(v) {
@@ -52,7 +58,8 @@ func resolveAuditLog() (string, error) {
 	return "", fmt.Errorf("%w(候选: %v)", ErrNoUsableAuditLog, candidates)
 }
 
-// usableAuditLog 可读性探测:只 open/close,绝不创建或截断文件。
+// usableAuditLog is a readability probe: open/close only, never creates or
+// truncates files.
 func usableAuditLog(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -61,8 +68,9 @@ func usableAuditLog(path string) bool {
 	return f.Close() == nil
 }
 
-// traceEntry 是时间线里的一条可读回放条目。字段与磁盘记录一一对应;
-// Args 取哈希载荷同源的规范化文本(ArgsString),视图只展示不改写。
+// traceEntry is one readable replay entry in the timeline. Fields map
+// one-to-one to the on-disk record; Args is the canonical text from the same
+// hash payload (ArgsString), shown as-is by the view.
 type traceEntry struct {
 	LineNo     int64  `json:"line_no"`
 	Timestamp  string `json:"timestamp"`
@@ -76,8 +84,9 @@ type traceEntry struct {
 	EntryHash  string `json:"entry_hash"`
 }
 
-// viewFilter 汇总四个工具的过滤维度;零值字段 = 不限制。
-// Since/Until 用 time.Time 零值语义(未提供不裁剪)。
+// viewFilter collects the filter dimensions of the four tools; zero-valued
+// fields mean unrestricted. Since/Until use time.Time zero-value semantics (not
+// supplied = no clipping).
 type viewFilter struct {
 	sessionID string
 	toolName  string
@@ -86,22 +95,26 @@ type viewFilter struct {
 	until     time.Time
 }
 
-// scanOutcome 是一次扫描的完整结果:命中条目 + 续传游标 + 统计计数。
+// scanOutcome is the complete result of one scan: matched entries,
+// continuation cursor, and counters.
 type scanOutcome struct {
 	Entries       []traceEntry `json:"entries"`
-	NextCursor    int64        `json:"next_cursor"` // 0 = 已扫尽;>0 = 以 cursor=该值续传
+	NextCursor    int64        `json:"next_cursor"` // 0 = exhausted; >0 = continue with cursor=this value
 	ScannedLines  int64        `json:"scanned_lines"`
-	MatchedTotal  int64        `json:"matched_total"` // 含被 limit 截断的命中,不含游标跳过行
+	MatchedTotal  int64        `json:"matched_total"` // includes matches truncated by limit, excludes lines skipped by cursor
 	MalformedSkip int64        `json:"malformed_skipped"`
 }
 
-// maxLineBytes 与 audit.Verify 同参:审计行可能携带长 args,单行上限 4MiB。
+// maxLineBytes matches audit.Verify: audit lines may carry long args, so the
+// per-line ceiling is 4 MiB.
 const maxLineBytes = 4 * 1024 * 1024
 
-// scanAuditLog 流式扫描 logPath:cursor 之前的行直接跳过(不解析);
-// 命中 filter 且未达 limit 的行进入 Entries,limit 满后仅继续计数不收集
-// (MatchedTotal 保持真实,NextCursor 由截断点决定)。
-// 空行与不可解析/非对象/缺必填字符串字段的行计入 MalformedSkip 并跳过。
+// scanAuditLog streams logPath: lines before cursor are skipped without
+// parsing; lines matching filter enter Entries until limit is reached, after
+// which only counting continues (MatchedTotal stays real, and NextCursor comes
+// from the truncation point). Blank lines and lines that fail to parse, are not
+// objects, or miss required string fields count toward MalformedSkip and are
+// skipped.
 func scanAuditLog(logPath string, cursor int64, f viewFilter, limit int) (*scanOutcome, error) {
 	r, err := audit.OpenLog(logPath, audit.OldestFirst)
 	if err != nil {
@@ -141,7 +154,8 @@ func scanAuditLog(logPath string, cursor int64, f viewFilter, limit int) (*scanO
 	return out, nil
 }
 
-// recordToTraceEntry 从 SDK Record 构造视图条目;避免反序列化多走一轮。
+// recordToTraceEntry builds a view entry from an SDK Record, avoiding an extra
+// deserialization round.
 func recordToTraceEntry(rec audit.Record, lineNo int64) traceEntry {
 	e := traceEntry{
 		LineNo:    lineNo,
@@ -161,9 +175,10 @@ func recordToTraceEntry(rec audit.Record, lineNo int64) traceEntry {
 	return e
 }
 
-// parseTraceEntry 把一行 JSON 还原为视图条目;缺任一必填字符串字段
-// (timestamp/identity/tool/outcome/prev_hash/entry_hash)或 args 键缺失
-// 都判为不可回放行(ok=false)。tx_step 缺失/非数字按非 tx 行容忍。
+// parseTraceEntry restores one JSON line to a view entry; any missing required
+// string field (timestamp/identity/tool/outcome/prev_hash/entry_hash) or a
+// missing args key marks the line unreplayable (ok=false). Missing or
+// non-numeric tx_step is tolerated as a non-tx row.
 func parseTraceEntry(line string, lineNo int64) (traceEntry, bool) {
 	if line == "" {
 		return traceEntry{}, false
@@ -191,8 +206,9 @@ func parseTraceEntry(line string, lineNo int64) (traceEntry, bool) {
 		return traceEntry{}, false
 	}
 	e.Args = args.ArgsString()
-	// prev_hash 是合法记录的必备键(与 Verify 的 requiredFields 同判据),
-	// 但视图不重算哈希,取到即弃,只保留"缺键=损坏"这一否决作用。
+	// prev_hash is a required key for a valid record (same criterion as Verify's
+	// requiredFields), but the view does not recompute hashes; it discards the
+	// value after lookup, keeping only its veto role: missing key = corrupt.
 	if _, ok := v.LookupString("prev_hash"); !ok {
 		return traceEntry{}, false
 	}
@@ -209,15 +225,18 @@ func parseTraceEntry(line string, lineNo int64) (traceEntry, bool) {
 	return e, true
 }
 
-// parseIntValue 读取 audit.Value 的整数形态:Value 不导出 kind,
-// 规范化十进制文本经 ArgsString 取得后 strconv 还原(非整数文本即报错)。
+// parseIntValue reads the integer form of audit.Value: Value does not export
+// kind, so take the canonical decimal text via ArgsString and parse it with
+// strconv (non-integer text errors).
 func parseIntValue(v *audit.Value) (int64, error) {
 	return strconv.ParseInt(v.ArgsString(), 10, 64)
 }
 
-// entryMatches 判定条目是否落入当前过滤视图。时间界比较用记录自身
-// 文本解析出的 RFC3339 时刻;时间戳不可解析的行在任何时间界过滤下
-// fail-closed 排除(无法定位区间的条目不冒充区间内数据)。
+// entryMatches decides whether an entry belongs to the current filtered view.
+// Time-bound comparison uses the RFC3339 time parsed from the record's own
+// text; lines with unparseable timestamps are excluded fail-closed under any
+// time-bound filter (an entry whose interval cannot be located must not
+// masquerade as data inside the interval).
 func entryMatches(e traceEntry, f viewFilter) bool {
 	if f.sessionID != "" && e.Identity != f.sessionID {
 		return false
@@ -243,7 +262,7 @@ func entryMatches(e traceEntry, f viewFilter) bool {
 	return true
 }
 
-// parseTimeBound 解析 since/until 入参(RFC3339,Z 或 ±偏移均可)。
+// parseTimeBound parses since/until inputs (RFC3339; Z or ±offset accepted).
 func parseTimeBound(name, value string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339, value)
 	if err != nil {
@@ -252,9 +271,11 @@ func parseTimeBound(name, value string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-// validateViewID 校验会话/工具/事务过滤标识。过滤值只做字符串等值比较、
-// 永不进入 exec 或路径,故不设字符类白名单;底线为非空、长度上限与
-// 控制字符拒绝(避免把换行/退格之类噪声带进回包与统计)。
+// validateViewID validates session/tool/transaction filter identifiers. Filter
+// values only do string equality and never enter exec or paths, so no
+// character-class whitelist is imposed; the floor is non-empty, a length
+// ceiling, and rejection of control characters (to keep noise like newlines and
+// backspaces out of responses and statistics).
 func validateViewID(kind, id string) error {
 	if id == "" {
 		return fmt.Errorf("trace: %s 不能为空", kind)

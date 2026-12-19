@@ -1,6 +1,8 @@
-// audit.go —— service 的哈希链审计写入面。家族约定:helper 各服务器各持
-// 本地副本,不做跨插件共享;本插件不加载 policy.toml,故不传 LogPath,由
-// LogAudit 回退 DefaultLogPath()(与 daedalus-shell 解析链一致)。
+// audit.go — hash-chain audit writer for service. Family convention: each
+// server keeps its own local copy of the helper; it is not shared across
+// plugins. This plugin does not load policy.toml, so it does not pass LogPath
+// and LogAudit falls back to DefaultLogPath() (matching daedalus-shell's
+// resolution chain).
 package main
 
 import (
@@ -11,9 +13,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// recordAudit 追加一条哈希链审计条目(只读工具,尽力而为):denied=入参
-// 校验拒绝,error=systemctl 执行失败;not-found/masked 是观测结果,走 success。
-// 失败只落一行 stderr 警告,不改变工具结果。
+// recordAudit appends a hash-chain audit entry (read-only tool, best effort):
+// denied = input-validation rejection, error = systemctl execution failure;
+// not-found/masked are observations and map to success. Failures only write a
+// one-line stderr warning and never change the tool result.
 func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	if cause != nil {
 		args["error"] = shortErrText(cause)
@@ -36,7 +39,8 @@ func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	}
 }
 
-// shortErrText 截取错误消息,防 systemctl 长 stderr 灌进哈希载荷。
+// shortErrText truncates error messages so long systemctl stderr cannot flood
+// the hash payload.
 func shortErrText(err error) string {
 	const maxRunes = 200
 	r := []rune(err.Error())

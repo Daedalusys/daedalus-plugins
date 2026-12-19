@@ -1,6 +1,7 @@
-// 五个 proc 工具的注册:名称、中文描述、手写 jsonschema 与只读注解。
-// 工具名与 manifest.tools 逐字一致(76 脚本构建期交叉核对 manifest ↔
-// 二进制 tools/list,漂移即构建失败)。
+// Registration for the five proc tools: names, descriptions, hand-written
+// JSON schemas, and read-only annotations. Tool names match manifest tools
+// verbatim; the build-time 76 script cross-checks manifest against the binary
+// tools/list and fails the build on drift.
 package main
 
 import (
@@ -16,8 +17,9 @@ func newServer() *mcp.Server {
 		Version: version.Version,
 	}, nil)
 
-	// go-sdk 的 DestructiveHint/OpenWorldHint 为 *bool 且 SDK 未导出取址
-	// 助手,按实证形态用局部变量取址(只读侦察必然非破坏性、封闭世界)。
+	// go-sdk exposes DestructiveHint/OpenWorldHint as *bool without an
+	// address-taking helper, so take the address of locals (read-only recon is
+	// necessarily non-destructive and closed-world).
 	nonDestructive := false
 	closedWorld := false
 	annotations := &mcp.ToolAnnotations{

@@ -1,16 +1,20 @@
-// systemd 全景视图三工具(daedalus-plugins#12)的实现面:失败单元 /
-// timer 下次触发 / 依赖图。工具注册仍在 main.go newServer 里一行调用
-// registerSystemdTools;本文件与 main.go / list.go 同包,拆文件动机是
-// 250 纯 LOC 上限。
+// Implementation of the three systemd panorama tools (daedalus-plugins#12):
+// failed units / next timer trigger / dependency graph. Registration stays in
+// main.go's newServer as one call to registerSystemdTools; split from main.go /
+// list.go to stay under the 250 pure LOC ceiling.
 //
-// 职责切分(issue 框架验证点的答复):systemd_* 是"systemd 全景视图"
-// (跨单元类型、无 objectmodel 载荷);service.query/service.list 是
-// "service kind 专属观测"(ServiceState + state 记忆)。三个新工具都是
-// 全局/跨类型视图,**不写 state.jsonl**(state 记忆语义钉在单资源观测)。
+// Responsibility split (answer to the issue's framework verification point):
+// systemd_* are "systemd panorama views" (cross-unit-type, no objectmodel
+// payload); service.query/service.list are "service-kind observation"
+// (ServiceState + state memory). The three new tools are global/cross-type
+// views and do NOT write state.jsonl (state memory is pinned to
+// single-resource observations).
 //
-// 安全边界与既有两工具同源:单元名先经白名单字符类 + 遍历检查 + 类型后缀
-// 全集核验(argv 构造前 fail-closed 拒绝),再 os/exec argv 直发 systemctl,
-// 绝不经过 sh -c;属性一律 --property 白名单逐项,不做任意属性透传。
+// Security boundary matches the existing two tools: unit names pass the
+// whitelist character class, traversal check, and full type-suffix check
+// (fail-closed rejection before argv construction), then run systemctl through
+// os/exec with direct argv, never sh -c; properties always use a per-item
+// --property whitelist, never arbitrary passthrough.
 package main
 
 import (
@@ -28,25 +32,27 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// unitTypeSuffixes 是单元类型后缀全集(systemd 原生 unit types)。三个新工具
-// 的单元名核验与 list-units 行解析都以它为准;service.list/service.query 的
-// ".service 专属"语义不受影响。
+// unitTypeSuffixes is the full set of systemd native unit type suffixes. Unit
+// name validation for the three new tools and list-units row parsing both use
+// it; service.list/service.query's ".service-only" semantics are unaffected.
 var unitTypeSuffixes = map[string]bool{
 	"automount": true, "device": true, "mount": true, "path": true,
 	"scope": true, "service": true, "slice": true, "socket": true,
 	"swap": true, "target": true, "timer": true,
 }
 
-// systemdFailedIn:systemd_failed 无参数(空对象 schema)。
+// systemdFailedIn: systemd_failed takes no arguments (empty object schema).
 type systemdFailedIn struct{}
 
-// unitIn 是 systemd_timer_next / systemd_dependencies 的共用入参形态。
+// unitIn is the shared input shape for systemd_timer_next and
+// systemd_dependencies.
 type unitIn struct {
 	Name string `json:"name"`
 }
 
-// failedUnitOut 是失败单元一行;三态键名与 ServiceState.Properties 的
-// systemctl 原生键对齐,但单元名不再限定 .service 后缀。
+// failedUnitOut is one failed-unit row; the three state keys match
+// ServiceState.Properties' native systemctl keys, but unit names are no longer
+// limited to the .service suffix.
 type failedUnitOut struct {
 	Unit        string `json:"unit"`
 	LoadState   string `json:"load_state"`
@@ -54,9 +60,11 @@ type failedUnitOut struct {
 	SubState    string `json:"sub_state"`
 }
 
-// timerNextOut 是 timer 观测载荷:USec 原值照抄 systemctl(KEY=VALUE 原文),
-// 派生字段给出 UTC RFC3339(仅 realtime 可用时;monotonic 原样保留不换算,
-// 其基准是 CLOCK_MONOTONIC,换成墙钟即造假)。
+// timerNextOut is the timer observation payload: USec values are copied
+// verbatim from systemctl (raw KEY=VALUE), and derived fields give UTC RFC3339
+// (only when realtime is available; monotonic is preserved as-is without
+// conversion because its base is CLOCK_MONOTONIC and converting it to wall
+// clock would fabricate a value).
 type timerNextOut struct {
 	Unit                    string `json:"unit"`
 	LoadState               string `json:"load_state"`
@@ -69,8 +77,9 @@ type timerNextOut struct {
 	NextElapseUSecMonotonic string `json:"next_elapse_usec_monotonic"`
 }
 
-// dependenciesOut 是依赖图一层邻接(直接 Wants/Requires/…,不做 --transitive
-// 递归:全图遍历是 systemd2 视图的事,本工具钉"直接依赖")。
+// dependenciesOut is one level of adjacency in the dependency graph (direct
+// Wants/Requires/..., no --transitive recursion: full-graph traversal belongs
+// to another view, and this tool pins direct dependencies).
 type dependenciesOut struct {
 	Unit       string   `json:"unit"`
 	LoadState  string   `json:"load_state"`
@@ -84,7 +93,8 @@ type dependenciesOut struct {
 	BoundBy    []string `json:"bound_by"`
 }
 
-// systemdTimerProperties / systemdDepsProperties 是两处 --property 白名单。
+// systemdTimerProperties / systemdDepsProperties are the two --property
+// whitelists.
 var systemdTimerProperties = []string{
 	"Id", "LoadState", "ActiveState", "SubState",
 	"LastTriggerUSec", "NextElapseUSecRealtime", "NextElapseUSecMonotonic",
@@ -94,8 +104,9 @@ var systemdDepsProperties = []string{
 	"Upstream", "Before", "After", "Conflicts", "BoundBy",
 }
 
-// registerSystemdTools 挂三个只读工具;注解与既有两工具同族(只读/非破坏/
-// 幂等/封闭世界)。描述形态对齐 service.query(中文:做什么/参数/返回)。
+// registerSystemdTools registers the three read-only tools; annotations match
+// the existing two tools (read-only/non-destructive/idempotent/closed-world).
+// Descriptions follow service.query's shape (what/arguments/returns).
 func registerSystemdTools(server *mcp.Server, annotations *mcp.ToolAnnotations) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "systemd_failed",
@@ -131,9 +142,11 @@ func registerSystemdTools(server *mcp.Server, annotations *mcp.ToolAnnotations) 
 	}, handleSystemdDependencies)
 }
 
-// 三个 systemd 工具的审计入口(handle*)拆住 systemd_audit.go,本文件保留
-// 实现面;结局判定统一按 audit.go 口径:denied=入参校验拒绝,error=systemctl
-// 执行失败或单元 not-found/masked,其余 success。systemdFailedResult 无入参。
+// The audit entry points (handle*) for the three systemd tools live in
+// systemd_audit.go; this file keeps the implementation. Outcomes follow
+// audit.go: denied = input-validation rejection, error = systemctl execution
+// failure or unit not-found/masked, everything else success.
+// systemdFailedResult takes no input.
 func systemdFailedResult(ctx context.Context) (*mcp.CallToolResult, string, error) {
 	const toolName = "systemd_failed"
 	out, err := runSystemctl(ctx, "list-units", "--state=failed", "--no-pager", "--no-legend")
@@ -151,7 +164,8 @@ func systemdTimerNextResult(ctx context.Context, in unitIn) (*mcp.CallToolResult
 	if err != nil {
 		return raisedError(toolName, err), "denied", err
 	}
-	// 视图专属门:显式给了非 .timer 后缀(属性表会全空,查询必然无意义)→ 拒。
+	// View-specific gate: an explicit non-.timer suffix is rejected (the
+	// property table would be empty, making the query meaningless).
 	if !strings.HasSuffix(unit, ".timer") {
 		denied := fmt.Errorf("systemd_timer_next 仅接受 timer 单元: %q", unit)
 		return raisedError(toolName, denied), "denied", denied
@@ -202,10 +216,12 @@ func systemdDependenciesResult(ctx context.Context, in unitIn) (*mcp.CallToolRes
 	return jsonResult(deps), "success", nil
 }
 
-// normalizeUnitTyped 是全景视图三工具的单元名门:字符类/遍历检查沿用
-// unitNamePattern 纪律,在此之上强制类型后缀属于 unitTypeSuffixes 全集。
-// defaultSuffix 非空时补全裸名(timer 视图用 "timer");为空则要求显式后缀
-// (依赖视图:补什么后缀都是猜)。
+// normalizeUnitTyped is the unit-name gate for the three panorama tools: it
+// follows unitNamePattern's character-class/traversal discipline and also
+// requires the type suffix to belong to unitTypeSuffixes. When defaultSuffix is
+// non-empty, bare names get it appended (timer view uses "timer"); when empty,
+// an explicit suffix is required (dependency view: guessing a suffix would be
+// wrong).
 func normalizeUnitTyped(name, defaultSuffix string) (string, error) {
 	if name == "" {
 		return "", errors.New("name 不能为空")
@@ -228,8 +244,9 @@ func normalizeUnitTyped(name, defaultSuffix string) (string, error) {
 	return name, nil
 }
 
-// runSystemctl 是 argv 直发的通用底座(与 runSystemctlShow/List 同纪律:
-// 30s 兜底超时 + stdin 置空防吞 JSON-RPC 帧);新三工具共用。
+// runSystemctl is the shared direct-argv base (same discipline as
+// runSystemctlShow/List: 30s fallback timeout and nil stdin so it cannot swallow
+// JSON-RPC frames); shared by the three new tools.
 func runSystemctl(ctx context.Context, args ...string) (string, error) {
 	execCtx, cancel := context.WithTimeout(ctx, systemctlTimeout)
 	defer cancel()
@@ -256,9 +273,11 @@ func runSystemctlShowProps(ctx context.Context, unit string, props []string) (ma
 	return parseKeyValueLines(out), nil
 }
 
-// parseUnitRows 解析 list-units 行:定位首个"带合法类型后缀的单元名"字段,
-// 跳过状态字形与对齐空白(纪律同 parseListUnits,后缀判定换用类型全集);
-// 后续 LOAD/ACTIVE/SUB 三列不足整行静默跳过。
+// parseUnitRows parses list-units rows: locate the first field that is a unit
+// name with a valid type suffix, skipping status glyphs and alignment spaces
+// (same discipline as parseListUnits, but suffix checking uses the full type
+// set); rows missing the following three LOAD/ACTIVE/SUB columns are silently
+// skipped.
 func parseUnitRows(out string) []failedUnitOut {
 	rows := []failedUnitOut{}
 	for _, line := range strings.Split(out, "\n") {
@@ -280,9 +299,11 @@ func isUnitToken(f string) bool {
 	return dot > 0 && unitNamePattern.MatchString(f) && unitTypeSuffixes[f[dot+1:]]
 }
 
-// unitNotFoundResult 是 systemd 全景视图三工具的 not-found 拒绝面:以逐字文案
-// 拒绝(systemctl show 对未知单元也退 0 并回 LoadState,退出码不可依赖)。
-// service.query 不共用本形状:它把 not-found 当观测结果返回(见 main.go)。
+// unitNotFoundResult is the not-found rejection surface for the three systemd
+// panorama tools: reject with verbatim text (systemctl show exits 0 even for
+// unknown units and returns LoadState, so the exit code is unreliable).
+// service.query does not share this shape: it returns not-found as an
+// observation (see main.go).
 func unitNotFoundResult(unit string, props map[string]string) *mcp.CallToolResult {
 	if ls := props["LoadState"]; ls == "not-found" || ls == "masked" {
 		return &mcp.CallToolResult{
@@ -293,8 +314,9 @@ func unitNotFoundResult(unit string, props map[string]string) *mcp.CallToolResul
 	return nil
 }
 
-// usecToRFC3339 把 systemd 微秒时刻转 UTC RFC3339;0/n-a/非法/超一年
-// (uint64 饱和即 systemd 的 infinity 哨兵)一律回空串(派生字段可选)。
+// usecToRFC3339 converts a systemd microsecond timestamp to UTC RFC3339;
+// 0/n-a/invalid/over one year (uint64 saturation is systemd's infinity
+// sentinel) all return an empty string (derived fields are optional).
 func usecToRFC3339(raw string) string {
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n <= 0 {

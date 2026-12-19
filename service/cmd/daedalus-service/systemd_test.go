@@ -1,6 +1,7 @@
-// systemd 全景三工具测试:夹具 systemctl(fakeSystemctl 复用 main_test.go
-// 机制)+ 内存 MCP 往返;钉 argv 全等、解析确定性、类型后缀门与 not-found
-// 姿势。与 main_list_test.go 分文件同因:250 纯 LOC 上限。
+// Tests for the three systemd panorama tools: fixture systemctl (reusing
+// main_test.go's fakeSystemctl) + in-memory MCP round trips; pins exact argv,
+// deterministic parsing, the type-suffix gate, and not-found behavior. Split
+// from main_list_test.go for the same 250 pure LOC ceiling.
 package main
 
 import (
@@ -18,7 +19,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// callTool 通用 tools/call:返回 (结果, 首个文本块)。
+// callNamedTool generic tools/call: returns (result, first text block).
 func callNamedTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
@@ -44,9 +45,10 @@ func readArgv(t *testing.T, capture string) []string {
 	return strings.Fields(string(raw))
 }
 
-// TestNewServer_HandshakeFiveTools 冒烟:服务器标识常量逐字固定,且恰有
-// 5 个工具 service.query + service.list + systemd 全景三件套
-// (集合恒等断言,多注册/漏注册都在此爆红)。
+// TestNewServer_HandshakeFiveTools smoke test: server identity constant is
+// pinned verbatim, and there are exactly 5 tools: service.query + service.list
+// + the three systemd panorama tools (set-equality assertion catches both extra
+// and missing registrations).
 func TestNewServer_HandshakeFiveTools(t *testing.T) {
 	if serverName != "daedalus-service" {
 		t.Errorf("serverName = %q, want %q", serverName, "daedalus-service")
@@ -139,7 +141,7 @@ func TestSystemdTimerNext_RejectsNonTimerAndNotFound(t *testing.T) {
 	capture := fakeSystemctl(t, "Id=sshd.service\nLoadState=not-found\n")
 	session, ctx := connectSession(t)
 
-	// 显式非 timer 后缀:拒,且零执行。
+	// Explicit non-timer suffix: rejected, with zero execution.
 	res, _ := callNamedTool(t, session, ctx, "systemd_timer_next", map[string]any{"name": "sshd.service"})
 	if !res.IsError {
 		t.Error("非 timer 单元竟然成功")
@@ -186,7 +188,8 @@ func TestSystemdDependencies_Happy(t *testing.T) {
 	}
 }
 
-// propFlags 把属性白名单展开为 --property=K 序列(与实现的逐项追加同形)。
+// propFlags expands the property whitelist into a --property=K sequence (same
+// shape as the implementation's per-item append).
 func propFlags(props []string) []string {
 	out := make([]string, 0, len(props))
 	for _, p := range props {
@@ -203,12 +206,12 @@ func TestNormalizeUnitTyped(t *testing.T) {
 		{"dnf-makecache", "timer", "dnf-makecache.timer", false},
 		{"sshd.service", "", "sshd.service", false},
 		{"getty@tty1.socket", "timer", "getty@tty1.socket", false},
-		{"sshd", "", "", true},         // 依赖视图:裸名必须拒(补后缀即猜)
-		{"a/b", "timer", "", true},     // 分隔符
-		{"a..b.service", "", "", true}, // 遍历
-		{"x.unknown", "", "", true},    // 表外类型后缀
+		{"sshd", "", "", true},         // dependency view: bare names rejected (guessing a suffix)
+		{"a/b", "timer", "", true},     // separators
+		{"a..b.service", "", "", true}, // traversal
+		{"x.unknown", "", "", true},    // unknown type suffix
 		{"", "timer", "", true},
-		{"-foo.timer", "", "", true}, // 前导 `-`:会被 systemctl show 解析成旗标,源头拒
+		{"-foo.timer", "", "", true}, // leading `-`: parsed as a flag by systemctl show, rejected at source
 		{"--state=x", "timer", "", true},
 	}
 	for _, tc := range cases {
@@ -229,7 +232,7 @@ func TestUsecToRFC3339(t *testing.T) {
 		"0":                    "",
 		"n/a":                  "",
 		"":                     "",
-		"18446744073709551615": "", // systemd infinity 哨兵(超 2100 年)
+		"18446744073709551615": "", // systemd infinity sentinel (beyond year 2100)
 		"-5":                   "",
 	}
 	for in, want := range cases {
@@ -239,10 +242,11 @@ func TestUsecToRFC3339(t *testing.T) {
 	}
 }
 
-// TestSystemdAudit_FailedAppendsEntry 钉 systemd_failed 的审计口径(镜像
-// fs 的审计钉死测试):一次成功调用恰追加一条哈希链条目,identity 固定
-// daedalus-service、tool/outcome 逐字对齐;t.Setenv 把链指到本测试独占
-// 文件,精确计数不被 TestMain 基线与其他测试污染。
+// TestSystemdAudit_FailedAppendsEntry pins systemd_failed's audit semantics
+// (mirroring fs's audit pinning test): one successful call appends exactly one
+// hash-chain entry, identity fixed to daedalus-service, tool/outcome verbatim;
+// t.Setenv points the chain at a file private to this test so exact counts are
+// not polluted by the TestMain baseline or other tests.
 func TestSystemdAudit_FailedAppendsEntry(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	t.Setenv(audit.EnvLogPath, logPath)

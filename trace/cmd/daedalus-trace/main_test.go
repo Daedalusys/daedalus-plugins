@@ -1,6 +1,7 @@
-// trace 工具层端到端测试:内存 MCP 会话 + LogAudit 真实哈希链夹具
-// (经 DAEDALUS_AUDIT_LOG_PATH env 注入,零触碰宿主 /var/log)。
-// 钉握手工具集、四工具回包形态、游标续传闭环、tx 回放与错误面。
+// End-to-end tool-layer tests for trace: in-memory MCP session + real
+// hash-chain fixture via LogAudit (injected through DAEDALUS_AUDIT_LOG_PATH,
+// never touching host /var/log). Pins the handshake tool set, four-tool
+// response shapes, cursor continuation loop, tx replay, and error surface.
 package main
 
 import (
@@ -17,8 +18,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// connectSession 建立内存内 MCP 会话(家族实证形态),结束时校验
-// 会话与服务器均干净退出。
+// connectSession creates an in-memory MCP session (family pattern) and checks
+// at cleanup that session and server exit cleanly.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -45,7 +46,7 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// callTrace 调用指定 trace 工具并返回 (结果, 首个文本块)。
+// callTrace calls the named trace tool and returns (result, first text block).
 func callTrace(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
@@ -62,9 +63,10 @@ func callTrace(t *testing.T, session *mcp.ClientSession, ctx context.Context, na
 	return res, text.Text
 }
 
-// fixtureLog 生成六行真实哈希链夹具(env 注入):两条 cli、两条 copilot
-// (其一 denied)、tx-9 事务 begin+apply 两步;tx apply 步显式携带前一步
-// entry_hash(与 daedalus-tx 发射端同法)。
+// fixtureLog builds a six-line real hash-chain fixture (env injected): two cli
+// rows, two copilot rows (one denied), and a two-step tx-9 transaction
+// begin+apply; the tx apply step explicitly carries the previous step's
+// entry_hash (same approach as the daedalus-tx emitter).
 func fixtureLog(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -137,8 +139,9 @@ func TestTraceSession_HappyAndCursor(t *testing.T) {
 	if view.Entries[0].Outcome != "denied" || view.Entries[1].Outcome != "success" {
 		t.Errorf("时间线序漂移: %+v", view.Entries)
 	}
-	// limit 截断 → next_cursor 续传闭环:fs.write_file 命中 line5/6,
-	// limit=1 首轮回 cursor=5,续传取尽后 cursor 归零。
+	// limit truncation → next_cursor continuation loop: fs.write_file matches
+	// line5/6; limit=1 first round returns cursor=5, and after continuation
+	// exhausts results the cursor resets to 0.
 	res, text = callTrace(t, session, ctx, "trace_tool", map[string]any{"tool_name": "fs.write_file", "limit": 1})
 	if res.IsError {
 		t.Fatalf("limit 回放被误判为错误: %s", text)
@@ -178,7 +181,8 @@ func TestTraceTx_HappyAndNotFound(t *testing.T) {
 	if view.TxID != "tx-9" || view.StepCount != 2 || len(view.Entries) != 2 || !view.ChainValid {
 		t.Fatalf("tx 回放漂移: %s", text)
 	}
-	// 创世点 = begin 步 tx_prev_hash(播种自最近非 tx 条目,非创世零值)。
+	// Genesis point = begin step's tx_prev_hash (seeded from the latest non-tx
+	// entry, not the zero genesis value).
 	if view.Genesis == "" || view.Genesis == audit.GenesisHash {
 		t.Errorf("tx 创世点应为前缀非 tx 条目哈希, got %q", view.Genesis)
 	}
@@ -207,7 +211,7 @@ func TestTraceSummary_Stats(t *testing.T) {
 		view.ByOutcome["error"] != 1 || view.ByIdentity["daedalus-tx"] != 2 {
 		t.Fatalf("分布漂移: %+v", view)
 	}
-	// 非 success = denied+error = 2/6。
+	// non-success = denied+error = 2/6.
 	if view.FailureRate < 0.33 || view.FailureRate > 0.34 {
 		t.Errorf("failure_rate = %v, want ≈1/3", view.FailureRate)
 	}
@@ -239,7 +243,8 @@ func TestTraceTools_ErrorSurface(t *testing.T) {
 			t.Errorf("错误文案形态漂移: %s", text)
 		}
 	}
-	// env 指向不可读路径 → 数据源缺失显式报错(不返回空壳)。
+	// env points at an unreadable path → missing data source errors explicitly
+	// (no empty shell).
 	t.Setenv(audit.EnvLogPath, filepath.Join(t.TempDir(), "missing.jsonl"))
 	res, text := callTrace(t, session, ctx, "trace_session", map[string]any{"session_id": "cli"})
 	if !res.IsError || !strings.Contains(text, "不可读") {

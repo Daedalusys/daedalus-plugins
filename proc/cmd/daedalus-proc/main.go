@@ -1,12 +1,15 @@
-// Command daedalus-proc 是进程侦察 MCP 服务器(stdio JSON-RPC,只读)。
+// Command daedalus-proc is a read-only process-recon MCP server (stdio
+// JSON-RPC).
 //
-// 直读 /proc 提供 5 个 L0 工具:proc_list(进程列表)/ proc_tree(进程树)/
-// proc_fds(打开的文件描述符)/ proc_listen(监听端口反查进程)/ proc_cgroup
-// (所属 systemd 单元)。与 002 ops 互补:ops 走 systemctl 管理单元,本服务器
-// 走 /proc 内省,不触碰任何控制面。
+// Direct /proc reads provide five L0 tools: proc_list (process list) /
+// proc_tree (process tree) / proc_fds (open file descriptors) / proc_listen
+// (map listening ports back to processes) / proc_cgroup (owning systemd unit).
+// Unlike ops tools that manage units through systemctl, this server
+// introspects /proc and touches no control plane.
 //
-// 安全边界:零 exec、零写入、无 kill/signal/renice(L2 变更走 daedalus-tx);
-// pid 一律正整数校验后 strconv.Itoa 拼接,字符串参数只做包含比较。
+// Security boundary: no exec, no writes, and no kill/signal/renice (L2 changes
+// go through daedalus-tx); pid is validated as a positive integer before
+// strconv.Itoa joins paths, and string arguments only do substring checks.
 package main
 
 import (
@@ -29,22 +32,24 @@ const serverName = "daedalus-proc"
 func main() {
 	server := newServer()
 
-	// SIGINT/SIGTERM 触发优雅退出;Run 返回后错误信息写 stderr,
-	// 以保持 stdout 的 JSON-RPC 数据流完整。
+	// SIGINT/SIGTERM trigger graceful shutdown; errors after Run returns go to
+	// stderr to keep stdout's JSON-RPC stream intact.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !isCleanShutdown(err) {
 		fmt.Fprintf(os.Stderr, "%s server error: %v\n", serverName, err)
-		// 家族统一纪律:非正常结束必须非零退出——宿主据此判定子服务器
-		// 死亡并重启;静默退 0 会把启动失败伪装成"干净关闭"。
+		// Family-wide rule: abnormal termination must exit non-zero so the host
+		// can detect that the child server died and restart it; silently exiting 0
+		// would disguise a startup failure as a clean shutdown.
 		os.Exit(1)
 	}
 }
 
-// isCleanShutdown 判定"正常结束":stdin 客户端断开(context.Canceled / EOF)与
-// SDK 内部 jsonrpc2.ErrServerClosing("server is closing: ...")。
-// ErrServerClosing 位于 internal 包无法用 errors.Is 匹配,按消息前缀归类。
+// isCleanShutdown recognizes clean termination: a client disconnect on stdin
+// (context.Canceled / EOF) and the SDK-internal jsonrpc2.ErrServerClosing
+// ("server is closing: ..."). ErrServerClosing lives in an internal package and
+// cannot be matched with errors.Is, so it is classified by message prefix.
 func isCleanShutdown(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return true
@@ -52,14 +57,16 @@ func isCleanShutdown(err error) bool {
 	return strings.HasPrefix(err.Error(), "server is closing")
 }
 
-// textResult 构造成功结果(单文本块);家族约定:helper 各服务器各持本地副本。
+// textResult builds a success result with a single text block; family
+// convention: each server keeps its own local copy.
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}
 }
 
-// jsonResult 输出 indent=2、不转义 HTML 的 JSON 文本块(家族统一形态)。
+// jsonResult emits an indented JSON text block without HTML escaping (the
+// uniform family shape).
 func jsonResult(v any) *mcp.CallToolResult {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -71,8 +78,8 @@ func jsonResult(v any) *mcp.CallToolResult {
 	return textResult(strings.TrimSuffix(buf.String(), "\n"))
 }
 
-// raisedError 构造 isError=true 的工具错误结果,文本形态与家族其余
-// 服务器一致:"Error executing tool <name>: <消息>"。
+// raisedError builds an isError=true tool error whose text matches the rest of
+// the family servers: "Error executing tool <name>: <message>".
 func raisedError(tool string, err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error executing tool %s: %v", tool, err)}},

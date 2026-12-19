@@ -1,8 +1,9 @@
-// /proc/net 监听表解析与 socket inode → pid 反查:tcp/tcp6 取 LISTEN(0A)
-// 状态,udp/udp6 取远端全零(未连接绑定)条目;进程归属经全量扫描
-// /proc/<pid>/fd 的 socket:[ino] 链接建立映射。fd 不可读(非 root 运行时读
-// 他人进程)时降级为可见进程 cmdline 的端口 token 线索,不把「读不到」当成
-// 「无主」。零 exec(不用 ss/netstat)、零写入。
+// Parses /proc/net listener tables and maps socket inodes back to pids.
+// tcp/tcp6 take LISTEN (0A) entries; udp/udp6 take unconnected binds with an
+// all-zero remote. Ownership is mapped by scanning every /proc/<pid>/fd for
+// socket:[ino] links. When fds are unreadable (non-root reading another
+// process), degrade to cmdline port-token hints instead of treating
+// "unreadable" as "unowned". Zero exec (no ss/netstat) and zero writes.
 package main
 
 import (
@@ -15,7 +16,7 @@ import (
 	"strings"
 )
 
-// socketEntry 是 /proc/net/{tcp,tcp6,udp,udp6} 中一行解析结果。
+// socketEntry is one parsed row from /proc/net/{tcp,tcp6,udp,udp6}.
 type socketEntry struct {
 	Proto   string `json:"proto"`
 	LocalIP string `json:"local_address"`
@@ -24,14 +25,16 @@ type socketEntry struct {
 	Inode   uint64 `json:"inode"`
 }
 
-// listenResult 是 proc_listen 视图载荷;unowned 为反查不到进程的条目数。
+// listenResult is the proc_listen view payload; Unowned counts entries whose
+// owning process could not be found.
 type listenResult struct {
 	Entries []listenEntry `json:"listeners"`
 	Scanned int           `json:"scanned_sockets"`
 	Unowned int           `json:"unowned_sockets"`
 }
 
-// listenEntry 是单个监听条目;attribution 三态见 attribution* 常量。
+// listenEntry is one listener; see the attribution* constants for the three
+// attribution states.
 type listenEntry struct {
 	socketEntry
 	PIDs        []int             `json:"pids"`
@@ -40,16 +43,18 @@ type listenEntry struct {
 	Hints       []attributionHint `json:"hints,omitempty"`
 }
 
-// 端口归属三态:fd_match 由 /proc/<pid>/fd 反查确定;cmdline_hint 是 fd 不可读
-// 时可见进程 cmdline 的端口 token 命中;unresolved 表示两条证据都拿不到。
+// Port attribution has three states: fd_match is confirmed via /proc/<pid>/fd;
+// cmdline_hint is a port-token hit in a visible process's cmdline when fds are
+// unreadable; unresolved means neither piece of evidence exists.
 const (
 	attributionFDMatch     = "fd_match"
 	attributionCmdlineHint = "cmdline_hint"
 	attributionUnresolved  = "unresolved"
 )
 
-// attributionHint 是端口归属的线索级证据:归因不来自 /proc/<pid>/fd(权限不足),
-// 而是来自可见进程的 cmdline 端口 token 命中 + cgroup 单元定位。
+// attributionHint is clue-level evidence: attribution comes not from
+// /proc/<pid>/fd (insufficient permissions) but from a visible process's
+// cmdline port token plus its cgroup unit.
 type attributionHint struct {
 	PID        int    `json:"pid"`
 	Cmdline    string `json:"cmdline"`
@@ -57,9 +62,10 @@ type attributionHint struct {
 	Match      string `json:"match"`
 }
 
-// portTokenMatch 按独立 token 判定 cmdline 是否指向该端口:argv 恰好等于端口号,
-// 或以 "--port=<port>" / ":<port>" 形式出现。不做裸子串匹配 —— 否则 1180801
-// 会把无关进程指认为 18080 的属主。
+// portTokenMatch decides whether cmdline names the port as an independent
+// token: argv equals the port number or appears as "--port=<port>" / ":<port>".
+// Never do raw substring matching — otherwise 1180801 would identify an
+// unrelated process as the owner of 18080.
 func portTokenMatch(args []string, port int) bool {
 	want := strconv.Itoa(port)
 	suffix := ":" + want
@@ -71,14 +77,16 @@ func portTokenMatch(args []string, port int) bool {
 	return false
 }
 
-// hintCandidate 是一个可见进程的 cmdline 快照;cgroup 单元留到命中时再解析。
+// hintCandidate is a cmdline snapshot of a visible process; its cgroup unit is
+// resolved only on a hit.
 type hintCandidate struct {
 	pid  int
 	argv []string
 }
 
-// cmdlineCandidates 枚举 /proc 下可读进程的 cmdline,作为 fd 反查失败时的
-// 线索来源。读不到 cmdline 的进程(hidepid 下的他人进程、内核线程)跳过。
+// cmdlineCandidates enumerates readable process cmdlines under /proc as the
+// clue source when fd lookup fails. Processes whose cmdline is unreadable
+// (other users under hidepid, kernel threads) are skipped.
 func cmdlineCandidates(root string) []hintCandidate {
 	pids, err := listPIDs(root)
 	if err != nil {
@@ -95,8 +103,8 @@ func cmdlineCandidates(root string) []hintCandidate {
 	return out
 }
 
-// cmdlineHints 在候选进程里找端口 token 命中者;命中时顺带解析该进程的
-// cgroup 单元,让线索能落到 systemd 单元上。
+// cmdlineHints finds candidates with a matching port token; on a hit it also
+// resolves the process's cgroup unit so the hint lands on a systemd unit.
 func cmdlineHints(root string, cands []hintCandidate, port int) []attributionHint {
 	var out []attributionHint
 	for _, c := range cands {
@@ -112,7 +120,7 @@ func cmdlineHints(root string, cands []hintCandidate, port int) []attributionHin
 	return out
 }
 
-// netFileStates 是各表文件对应的协议标签。
+// netFiles pairs each /proc/net table file with its protocol label.
 var netFiles = []struct {
 	name, proto string
 }{
@@ -120,7 +128,8 @@ var netFiles = []struct {
 	{"net/udp", "udp"}, {"net/udp6", "udp"},
 }
 
-// parseNetLine 解析数据行(首列形如 "12:",字段序:local rem st ... inode[9])。
+// parseNetLine parses a data row (first column like "12:"; field order:
+// local rem st ... inode[9]).
 func parseNetLine(line, proto string) (socketEntry, bool) {
 	fields := strings.Fields(line)
 	if len(fields) < 10 || !strings.HasSuffix(fields[0], ":") {
@@ -145,7 +154,8 @@ func parseNetLine(line, proto string) (socketEntry, bool) {
 		}
 		e.State = "LISTEN"
 	case "udp":
-		// udp 无 LISTEN 态:远端地址+端口全零 = 未连接绑定(服务监听形态)。
+		// UDP has no LISTEN state: all-zero remote address and port is an
+		// unconnected bind (a listening service).
 		if (rem != "0.0.0.0" && rem != "::") || remPort != 0 {
 			return socketEntry{}, false
 		}
@@ -157,8 +167,8 @@ func parseNetLine(line, proto string) (socketEntry, bool) {
 	return e, true
 }
 
-// parseHexAddress 解析 "0100007F:1F90" 形态:IP 按 32 位字小端序
-// (x86/arm64 内核打印规则),端口为大写十六进制。
+// parseHexAddress parses "0100007F:1F90": the IP is little-endian by 32-bit
+// words (x86/arm64 kernel printing order), and the port is uppercase hex.
 func parseHexAddress(s string) (string, int, error) {
 	ipPart, portPart, ok := strings.Cut(s, ":")
 	if !ok {
@@ -175,7 +185,7 @@ func parseHexAddress(s string) (string, int, error) {
 	if n := len(raw); n != 4 && n != 16 {
 		return "", 0, fmt.Errorf("IP 字节数异常: %d", n)
 	}
-	// 每 4 字节一组反转(小端);v4 反转后即点分十进制。
+	// Reverse each 4-byte group (little-endian); v4 then reads as dotted decimal.
 	buf := make([]byte, len(raw))
 	for i := 0; i < len(raw); i += 4 {
 		for j := 0; j < 4; j++ {
@@ -185,8 +195,9 @@ func parseHexAddress(s string) (string, int, error) {
 	return net.IP(buf).String(), int(port), nil
 }
 
-// scanListenSockets 读取四类表并按 proto/port 过滤;表文件缺失跳过
-// (如精简容器无 IPv6),四类全无才报错。
+// scanListenSockets reads the four tables and filters by proto/port; missing
+// table files are skipped (e.g. minimal containers without IPv6), and an error
+// is returned only when none of the four is readable.
 func scanListenSockets(root, proto string, port int) ([]socketEntry, error) {
 	var out []socketEntry
 	seen := 0
@@ -213,8 +224,9 @@ func scanListenSockets(root, proto string, port int) ([]socketEntry, error) {
 	return out, nil
 }
 
-// socketOwnerMap 全量扫描 /proc/<pid>/fd,建 inode → pids 映射;
-// 无权限的进程目录静默跳过(反查降级为 unowned)。
+// socketOwnerMap scans all /proc/<pid>/fd links to build an inode → pids map;
+// directories without permission are silently skipped so lookup degrades to
+// unowned.
 func socketOwnerMap(root string) map[uint64][]int {
 	m := map[uint64][]int{}
 	pids, err := listPIDs(root)
@@ -266,8 +278,9 @@ func slicesContains(xs []int, x int) bool {
 	return false
 }
 
-// resolveListen 组合表扫描与 inode 反查,产出带进程归属的监听视图;
-// fd 反查不到时按可见进程 cmdline 的端口 token 给出线索级归因。
+// resolveListen combines table scanning with inode lookup to produce a
+// listener view with process ownership; when fd lookup finds nothing, it falls
+// back to clue-level attribution from visible cmdline port tokens.
 func resolveListen(root, proto string, port int) (*listenResult, error) {
 	socks, err := scanListenSockets(root, proto, port)
 	if err != nil {

@@ -1,5 +1,6 @@
-// netproc.go 基元层单测:十六进制地址/端口解码、表行判别、inode→pid 反查
-// 与监听视图组合。夹具表行与本机 /proc/net/tcp 实录同构。
+// Unit tests for netproc.go primitives: hex address/port decoding, table-row
+// acceptance, inode→pid lookup, and listener view composition. Fixture rows
+// mirror a real /proc/net/tcp capture from this host.
 package main
 
 import (
@@ -126,9 +127,10 @@ func TestPortTokenMatch(t *testing.T) {
 	}
 }
 
-// makeListenHintFixture 生成最小 /proc 树:18080 的监听 socket 无 fd 归属
-// (inode 4242 不出现在任何 fd 链接里),另有两条可见 cmdline —— 60 号含裸
-// 子串 1180801,61 号含 --port=18080。
+// makeListenHintFixture builds a minimal /proc tree: the 18080 listening
+// socket has no fd owner (inode 4242 appears in no fd link), and two visible
+// cmdlines exist — pid 60 contains the bare substring 1180801, pid 61 contains
+// --port=18080.
 func makeListenHintFixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -175,7 +177,8 @@ func TestListenSocket_CmdlineHint_MatchesTokenOnly(t *testing.T) {
 
 func TestListenSocket_UnresolvedWhenNoHint(t *testing.T) {
 	root := makeListenHintFixture(t)
-	// 只留含 1180801 的诱饵进程,socket 仍无 fd 归属 → 无任何 token 命中。
+	// Keep only the decoy process containing 1180801; the socket still has no
+	// fd owner, so no token matches.
 	if err := os.RemoveAll(filepath.Join(root, "61")); err != nil {
 		t.Fatal(err)
 	}

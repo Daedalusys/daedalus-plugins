@@ -1,4 +1,5 @@
-// procfds.go 基元层单测:fd 链接分类、fdinfo pos、cgroup 解析与 \xNN 还原。
+// Unit tests for procfds.go primitives: fd link classification, fdinfo pos,
+// cgroup parsing, and \xNN unescaping.
 package main
 
 import (
@@ -116,8 +117,9 @@ func TestParseCgroup(t *testing.T) {
 	}
 }
 
-// TestProcFds_DeniedPidReturnsPartialNotError 钉死权限降级形态:他人进程的
-// fd 目录不可读时,工具返回空 entries + denied 标记,而不是整体报错。
+// TestProcFds_DeniedPidReturnsPartialNotError pins the permission-degradation
+// shape: when another process's fd directory is unreadable, the tool returns
+// empty entries plus the denied flag instead of failing the whole call.
 func TestProcFds_DeniedPidReturnsPartialNotError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 不受目录权限约束,构造不出不可读的 /proc/<pid>/fd")

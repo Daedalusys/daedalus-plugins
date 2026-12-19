@@ -1,5 +1,6 @@
-// procfs.go 基元层单测:stat/status/cmdline 解析、pid 枚举、根解析、
-// 双采样列表与进程树。真实内核 stat 行样本取自本机 /proc/self/stat。
+// Unit tests for procfs.go primitives: stat/status/cmdline parsing, pid
+// enumeration, root resolution, two-sample listing, and the process tree. The
+// real kernel stat row sample comes from this host's /proc/self/stat.
 package main
 
 import (
@@ -11,7 +12,8 @@ import (
 	"testing"
 )
 
-// 本机 /proc/self/stat 实录(comm=cat,utime/stime=0):字段序防回归样本。
+// Recorded from this host's /proc/self/stat (comm=cat, utime/stime=0): a
+// field-order regression sample.
 const realStatLine = "309788 (cat) R 309786 309786 309786 0 -1 4194304 133 0 0 0 5 3 0 0 20 0 1 0 3372605 6098944 448 18446744073709551615\n"
 
 func TestParseStat(t *testing.T) {

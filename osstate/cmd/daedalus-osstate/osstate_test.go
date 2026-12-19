@@ -1,5 +1,6 @@
-// daedalus-osstate 的行为测试:发行版解析、包管理器优先级与 init 探测全部
-// 经 seam 注入,单测永不读取宿主 /etc,也不探测宿主真实 PATH。
+// daedalus-osstate behavior tests: distro parsing, package manager priority,
+// and init detection are all injected through seams, so unit tests never read
+// host /etc or probe the host's real PATH.
 package main
 
 import (
@@ -17,8 +18,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/sysinfo"
 )
 
-// TestMain 把审计链指向临时文件,避免测试期工具调用尝试写默认 /var/log
-// 落点产生无关警告噪声。
+// TestMain points the audit chain at a temp file so test-period tool calls do
+// not try the default /var/log target and emit unrelated warning noise.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-osstate-audit-main-*")
 	if err != nil {
@@ -31,7 +32,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakePathSet 返回只认给定路径集合的存在性替身(顺序无关,不含隐式路径)。
+// fakePathSet returns an existence double recognizing only the given path set
+// (order-independent, no implicit paths).
 func fakePathSet(paths ...string) func(string) bool {
 	set := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
@@ -43,7 +45,7 @@ func fakePathSet(paths ...string) func(string) bool {
 	}
 }
 
-// stubPathExists 在单个测试期内替换包级存在性 seam。
+// stubPathExists replaces the package-level existence seam for one test.
 func stubPathExists(t *testing.T, fn func(string) bool) {
 	t.Helper()
 	old := pathExists
@@ -51,7 +53,7 @@ func stubPathExists(t *testing.T, fn func(string) bool) {
 	t.Cleanup(func() { pathExists = old })
 }
 
-// stubSysinfoRoot 把发行版采集重定向到夹具根目录。
+// stubSysinfoRoot redirects distro collection to the fixture root.
 func stubSysinfoRoot(t *testing.T, root string) {
 	t.Helper()
 	old := newSysinfoService
@@ -61,7 +63,7 @@ func stubSysinfoRoot(t *testing.T, root string) {
 	t.Cleanup(func() { newSysinfoService = old })
 }
 
-// writeOSRelease 在夹具根下写 etc/os-release。
+// writeOSRelease writes etc/os-release under the fixture root.
 func writeOSRelease(t *testing.T, root, content string) {
 	t.Helper()
 	etc := filepath.Join(root, "etc")
@@ -73,8 +75,8 @@ func writeOSRelease(t *testing.T, root, content string) {
 	}
 }
 
-// roundTrip 把任意回包形态序列化再解析回 map:断言的是线上 JSON 形状,
-// 而不是 Go 侧的内部结构体。
+// roundTrip serializes any response shape and parses it back into a map: it
+// asserts the wire JSON shape, not Go-side internal structs.
 func roundTrip(t *testing.T, v any) map[string]any {
 	t.Helper()
 	data, err := json.Marshal(v)
@@ -88,7 +90,7 @@ func roundTrip(t *testing.T, v any) map[string]any {
 	return out
 }
 
-// connectSession 建立内存内客户端/服务器会话。
+// connectSession creates an in-memory client/server session.
 func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	server := newServer()
@@ -116,7 +118,8 @@ func connectSession(t *testing.T) (*mcp.ClientSession, context.Context) {
 	return session, ctx
 }
 
-// TestOSStatePayload 验证发行版三字段与包管理器命中结果。
+// TestOSStatePayload verifies the three distro fields and package manager
+// detection.
 func TestOSStatePayload(t *testing.T) {
 	root := t.TempDir()
 	writeOSRelease(t, root, "# 注释行\n"+
@@ -148,7 +151,8 @@ func TestOSStatePayload(t *testing.T) {
 	}
 }
 
-// TestPackageManagerPriority 钉死候选表顺序:apt 先于 dnf,不按字母序实现。
+// TestPackageManagerPriority pins candidate table order: apt before dnf, not
+// alphabetical.
 func TestPackageManagerPriority(t *testing.T) {
 	got := detectPackageManager(fakePathSet("/usr/bin/apt-get", "/usr/bin/dnf"))
 	if got.Name != "apt" || got.Binary != "/usr/bin/apt-get" {
@@ -156,7 +160,8 @@ func TestPackageManagerPriority(t *testing.T) {
 	}
 }
 
-// TestPackageManagerAbsent 全不命中时给 unknown 而不是猜一个。
+// TestPackageManagerAbsent returns unknown rather than guessing when nothing
+// matches.
 func TestPackageManagerAbsent(t *testing.T) {
 	got := detectPackageManager(fakePathSet())
 	if got.Name != "unknown" || got.Binary != "" {
@@ -164,7 +169,8 @@ func TestPackageManagerAbsent(t *testing.T) {
 	}
 }
 
-// TestOSStateOSReleaseMissing 夹具为空时整包退化为 error 键,且不带 distro。
+// TestOSStateOSReleaseMissing: when the fixture is empty the whole payload degrades to
+// an error key and carries no distro.
 func TestOSStateOSReleaseMissing(t *testing.T) {
 	stubSysinfoRoot(t, t.TempDir())
 	stubPathExists(t, fakePathSet())
@@ -178,7 +184,8 @@ func TestOSStateOSReleaseMissing(t *testing.T) {
 	}
 }
 
-// TestDetectInit 只认 /run/systemd/system 存在,其余一律 unknown。
+// TestDetectInit only recognizes /run/systemd/system existing; everything else
+// is unknown.
 func TestDetectInit(t *testing.T) {
 	if got := detectInit(fakePathSet("/run/systemd/system")); got != "systemd" {
 		t.Errorf("detectInit(systemd) = %q, want systemd", got)

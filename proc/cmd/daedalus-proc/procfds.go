@@ -1,5 +1,6 @@
-// proc_fds 与 proc_cgroup 的 /proc 读取基元:fd 符号链接分类(含 fdinfo
-// pos)与 cgroup 路径解析、systemd 单元定位。零 exec、零写入。
+// /proc read primitives for proc_fds and proc_cgroup: fd symlink classification
+// (including fdinfo pos), cgroup path parsing, and systemd unit resolution.
+// Zero exec and zero writes.
 package main
 
 import (
@@ -10,9 +11,9 @@ import (
 	"strings"
 )
 
-// fdEntry 是单个文件描述符视图:kind ∈ file|socket|pipe|other;
-// target 为符号链接目标(socket:[ino]/pipe:[ino]/路径);pos 为 fdinfo 的
-// 读写偏移(不可读时省略)。
+// fdEntry is one file-descriptor view: kind ∈ file|socket|pipe|other;
+// target is the symlink target (socket:[ino]/pipe:[ino]/path); pos is the
+// read/write offset from fdinfo (omitted when unreadable).
 type fdEntry struct {
 	FD     int    `json:"fd"`
 	Kind   string `json:"kind"`
@@ -20,7 +21,7 @@ type fdEntry struct {
 	Pos    *int64 `json:"pos,omitempty"`
 }
 
-// classifyFdLink 按链接目标前缀分类,判据与 lsof 惯例一致。
+// classifyFdLink classifies by symlink target prefix, matching lsof conventions.
 func classifyFdLink(target string) string {
 	switch {
 	case strings.HasPrefix(target, "socket:["):
@@ -34,8 +35,8 @@ func classifyFdLink(target string) string {
 	}
 }
 
-// readFdPos 从 fdinfo 抽 pos 字段;缺文件/缺行/非整数一律返回 nil(不报错,
-// 特殊 fd 本无偏移)。
+// readFdPos extracts the pos field from fdinfo; a missing file, missing line,
+// or non-integer returns nil (not an error: special fds have no offset).
 func readFdPos(path string) *int64 {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -52,9 +53,10 @@ func readFdPos(path string) *int64 {
 	return nil
 }
 
-// scanProcFDs 读取 /proc/<pid>/fd 全量条目并按 kinds 白名单过滤
-// (kinds 为空 = 全收,含 other 类如 anon_inode/eventfd);单个 fd 在
-// 枚举与 readlink 之间被关闭的竞态计入 unreadable 跳过。
+// scanProcFDs reads all entries of /proc/<pid>/fd and filters by the kinds
+// allowlist (empty kinds = accept all, including other-class entries such as
+// anon_inode/eventfd); an fd closed between enumeration and readlink is a race
+// that counts toward unreadable and is skipped.
 func scanProcFDs(root string, pid int, kinds []string) ([]fdEntry, int, error) {
 	dir := filepath.Join(root, strconv.Itoa(pid), "fd")
 	links, err := os.ReadDir(dir)
@@ -90,11 +92,13 @@ func scanProcFDs(root string, pid int, kinds []string) ([]fdEntry, int, error) {
 	return entries, unreadable, nil
 }
 
-// unitSuffixes 是 systemd 单元类型后缀;路径段以其一结尾即视为单元名。
+// unitSuffixes are systemd unit type suffixes; a path segment ending in one is
+// a unit name.
 var unitSuffixes = []string{".service", ".socket", ".target", ".timer",
 	".mount", ".slice", ".scope", ".swap", ".path"}
 
-// unescapeCgroup 复刻 cgroup v2 对控制字符的 \xNN 转义还原(空格=\x20)。
+// unescapeCgroup mirrors cgroup v2's \xNN unescaping of control characters
+// (space = \x20).
 func unescapeCgroup(seg string) string {
 	for {
 		i := strings.Index(seg, `\x`)
@@ -109,9 +113,10 @@ func unescapeCgroup(seg string) string {
 	}
 }
 
-// parseCgroup 解析 /proc/<pid>/cgroup:逐行 "hierarchy:controllers:path",
-// 返回 控制器→路径 map 与最内层 systemd 单元名(取 v2 "0::" 行或 v1
-// name=systemd 行的最后一个路径段,须以单元后缀结尾;否则 unit 为空)。
+// parseCgroup parses /proc/<pid>/cgroup line by line
+// ("hierarchy:controllers:path") and returns a controller→path map plus the
+// innermost systemd unit name (the last path segment of the v2 "0::" line or
+// a v1 name=systemd line, requiring a unit suffix; otherwise unit is empty).
 func parseCgroup(data string) (paths map[string]string, unit string) {
 	paths = map[string]string{}
 	for _, line := range strings.Split(data, "\n") {

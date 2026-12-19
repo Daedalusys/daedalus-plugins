@@ -1,5 +1,6 @@
-// filesystem_info 的解析与行为测试:挂载点来源只有 /proc/self/mountinfo,
-// 夹具通过 readFile seam 注入,单测永不读取宿主 /proc。
+// Parsing and behavior tests for filesystem_info: the only mountpoint source
+// is /proc/self/mountinfo, fixtures are injected through the readFile seam, and
+// unit tests never read host /proc.
 package main
 
 import (
@@ -10,8 +11,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// mountInfoFixture 覆盖三类行:普通 ext4 根、带 \040 空格的挂载点、
-// 无 source 语义的 overlay,以及一行缺 " - " 分隔的畸形行。
+// mountInfoFixture covers these rows: a normal ext4 root, a mountpoint with a
+// \040 space, an overlay with no source semantics, and a malformed line missing
+// the " - " separator.
 const mountInfoFixture = `36 35 98:0 / / rw,relatime - ext4 /dev/sda1 rw
 37 36 0:32 / /mnt/with\040space rw,nosuid - overlay overlay rw,lowerdir=/a:/b
 38 36 0:33 / /data rw - xfs /dev/sdb1 rw
@@ -34,7 +36,8 @@ func TestParseMountInfo(t *testing.T) {
 	}
 }
 
-// TestUnescapeMountField 只还原 POSIX octal 转义,其余反斜杠序列原样保留。
+// TestUnescapeMountField restores only POSIX octal escapes; other backslash
+// sequences are kept verbatim.
 func TestUnescapeMountField(t *testing.T) {
 	cases := map[string]string{
 		`/mnt/with\040space`: "/mnt/with space",
@@ -49,7 +52,8 @@ func TestUnescapeMountField(t *testing.T) {
 	}
 }
 
-// TestFilesystemDefaultRoot 省略入参时只查根挂载点。
+// TestFilesystemDefaultRoot queries only the root mountpoint when input is
+// omitted.
 func TestFilesystemDefaultRoot(t *testing.T) {
 	out := filesystemPayload([]byte(mountInfoFixture), nil)
 	list, ok := out["mountpoints"].([]mountEntry)
@@ -64,7 +68,8 @@ func TestFilesystemDefaultRoot(t *testing.T) {
 	}
 }
 
-// TestFilesystemUnknownMountpoint 未命中的挂载点一次性报全,且不返回半份结果。
+// TestFilesystemUnknownMountpoint reports all missed mountpoints at once and
+// returns no partial result.
 func TestFilesystemUnknownMountpoint(t *testing.T) {
 	out := filesystemPayload([]byte(mountInfoFixture), []string{"/", "/missing", "/gone"})
 	if _, ok := out["mountpoints"]; ok {
@@ -75,7 +80,8 @@ func TestFilesystemUnknownMountpoint(t *testing.T) {
 	}
 }
 
-// TestFilesystemIllegalInput 空串与控制字符在拼路径前拒绝,不 panic。
+// TestFilesystemIllegalInput rejects empty strings and control characters
+// before path joining, without panicking.
 func TestFilesystemIllegalInput(t *testing.T) {
 	for _, requested := range [][]string{{""}, {"/tmp\x00evil"}, {"/a\nb"}} {
 		out := filesystemPayload([]byte(mountInfoFixture), requested)
@@ -85,8 +91,9 @@ func TestFilesystemIllegalInput(t *testing.T) {
 	}
 }
 
-// TestFilesystemStackedMountTakesLast 同一挂载点出现多次时取最后一条:
-// mountinfo 按挂载顺序追加,后出现者是当前可见挂载。
+// TestFilesystemStackedMountTakesLast takes the last entry when a mountpoint
+// appears multiple times: mountinfo appends in mount order, so the later one is
+// the currently visible mount.
 func TestFilesystemStackedMountTakesLast(t *testing.T) {
 	source := `36 35 98:0 / / rw - btrfs /dev/sda1 rw
 99 36 0:40 / / rw - overlay overlay rw
@@ -101,7 +108,8 @@ func TestFilesystemStackedMountTakesLast(t *testing.T) {
 	}
 }
 
-// TestFilesystemRequestedOrderPreserved 结果顺序跟请求顺序一致,便于调用方对齐。
+// TestFilesystemRequestedOrderPreserved keeps result order equal to request
+// order for caller alignment.
 func TestFilesystemRequestedOrderPreserved(t *testing.T) {
 	out := filesystemPayload([]byte(mountInfoFixture), []string{"/data", "/"})
 	list, ok := out["mountpoints"].([]mountEntry)
@@ -113,9 +121,10 @@ func TestFilesystemRequestedOrderPreserved(t *testing.T) {
 	}
 }
 
-// TestSeamsAreInjectable 是 seam 完整性的守门测试:os_state 的路径探测必须
-// 全部落在固定候选表内(证明没有 PATH 搜索),filesystem_info 的内容读取必须
-// 走 readFile seam(证明单测不会读宿主 /proc)。
+// TestSeamsAreInjectable is the seam-completeness gate test: os_state path
+// probes must all fall within the fixed candidate table (proving no PATH
+// search), and filesystem_info content reads must go through the readFile seam
+// (proving unit tests do not read host /proc).
 func TestSeamsAreInjectable(t *testing.T) {
 	var probed []string
 	stubPathExists(t, func(p string) bool {

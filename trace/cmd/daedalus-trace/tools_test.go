@@ -1,5 +1,6 @@
-// trace 声明面测试:握手工具集的 schema/描述/注解钉死与错误文案形态。
-// 与 main_test.go 分文件同家族惯例:250 纯 LOC 上限。
+// Declaration tests for trace: pins handshake tool set schema/descriptions/
+// annotations and error text shape. Split from main_test.go per family
+// convention: 250 pure LOC ceiling.
 package main
 
 import (
@@ -11,7 +12,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TestTraceToolSpecs 声明面:四工具名称/中文描述/required 集与注解族钉死。
+// TestTraceToolSpecs declaration surface: pins four tool names, descriptions,
+// required sets, and annotation family.
 func TestTraceToolSpecs(t *testing.T) {
 	fixtureLog(t)
 	session, ctx := connectSession(t)
@@ -55,7 +57,8 @@ func TestTraceToolSpecs(t *testing.T) {
 	}
 }
 
-// findTool 经 tools/list 按名称取回指定工具声明(家族各持本地副本)。
+// findTool retrieves a tool declaration by name via tools/list (each family
+// server keeps its own local copy).
 func findTool(t *testing.T, session *mcp.ClientSession, ctx context.Context, name string) *mcp.Tool {
 	t.Helper()
 	res, err := session.ListTools(ctx, nil)

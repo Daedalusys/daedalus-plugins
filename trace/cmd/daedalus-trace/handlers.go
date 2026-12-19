@@ -1,9 +1,10 @@
-// trace 四工具的入参解析、视图载荷与处理器:trace_session / trace_tool /
-// trace_tx / trace_summary。扫描/过滤/游标机制住在 scan.go;本文件零 exec、
-// 零写入。会话维度说明:audit.jsonl 无独立 session 字段,identity(调用者
-// 身份,如 daedalus-copilot / daedalus-host / daedalus-tx / cli)即现状下
-// 唯一的时间线归属维度,trace_session 按 identity 等值过滤(032 会话侧视图
-// 落地后再演进语义,不预留空转参数)。
+// Input parsing, view payloads, and handlers for the four trace tools:
+// trace_session / trace_tool / trace_tx / trace_summary. Scanning, filtering,
+// and cursor mechanics live in scan.go; this file has zero exec and zero
+// writes. On the session dimension: audit.jsonl has no standalone session
+// field, so identity (caller identity such as daedalus-copilot, daedalus-host,
+// daedalus-tx, or cli) is the only timeline-ownership dimension today, and
+// trace_session filters by identity equality (no idle placeholder argument).
 package main
 
 import (
@@ -18,7 +19,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// 分页缺省与上限:limit 超上限即拒绝(而非静默截断),防"顺手全量拉取"。
+// Pagination defaults and ceiling: a limit above the ceiling is rejected (not
+// silently truncated) to prevent "casual full pulls".
 const (
 	defaultLimit = 100
 	maxLimit     = 500
@@ -49,7 +51,8 @@ type traceSummaryIn struct {
 	Until *string `json:"until"`
 }
 
-// 视图载荷:scanOutcome 为匿名内嵌(JSON 字段提升到外层)。
+// View payloads: scanOutcome is embedded anonymously (JSON fields are promoted
+// to the outer object).
 type sessionView struct {
 	LogPath   string `json:"log_path"`
 	SessionID string `json:"session_id"`
@@ -71,7 +74,8 @@ type txView struct {
 	Entries    []traceEntry `json:"entries"`
 }
 
-// summaryView 是总体统计;FailureRate = 非 success 条目占比。
+// summaryView holds overall statistics; FailureRate is the share of non-success
+// entries.
 type summaryView struct {
 	LogPath          string           `json:"log_path"`
 	Total            int64            `json:"total"`
@@ -86,7 +90,8 @@ type summaryView struct {
 	MalformedSkipped int64            `json:"malformed_skipped"`
 }
 
-// resolveBounds 解析 since/until/cursor/limit 公共分页参数。
+// resolveBounds parses the shared since/until/cursor/limit pagination
+// arguments.
 func resolveBounds(since, until *string, cursor *int64, limit *int) (viewFilter, int64, int, error) {
 	var f viewFilter
 	var err error
@@ -177,10 +182,12 @@ func traceToolResult(_ context.Context, in traceToolIn) (*mcp.CallToolResult, st
 	return jsonResult(toolView{LogPath: logPath, ToolName: in.ToolName, scanOutcome: *out}), "success", nil
 }
 
-// handleTraceTx 单事务完整回放:不设分页(回放语义即"全部 step"),
-// 零命中视为事务不存在而报错(fail-closed,不返回空壳)。
-// ChainValid 是同事务相邻条目 tx_prev_hash == 前一条 entry_hash 的链
-// 连续性目测(创世条目的 tx_prev_hash 指向全局链,无法在本视图内验证)。
+// handleTraceTx replays one transaction in full: no pagination (replay means
+// all steps), and zero matches is reported as a missing transaction
+// (fail-closed, never returning an empty shell). ChainValid is a visual check
+// that adjacent entries of the same transaction satisfy tx_prev_hash == the
+// previous entry_hash (the genesis entry's tx_prev_hash points at the global
+// chain and cannot be verified in this view).
 func handleTraceTx(ctx context.Context, _ *mcp.CallToolRequest, in traceTxIn) (*mcp.CallToolResult, any, error) {
 	res, outcome, cause := traceTxResult(ctx, in)
 	recordAudit("trace_tx", outcome, map[string]any{"tx_id": in.TxID}, cause)
@@ -256,7 +263,7 @@ func traceSummaryResult(_ context.Context, in traceSummaryIn) (*mcp.CallToolResu
 	return jsonResult(view), "success", nil
 }
 
-// scanOrErr 解析路径 + 执行扫描的公共两步串联。
+// scanOrErr is the shared two-step composition: resolve path + run scan.
 func scanOrErr(f viewFilter, cursor int64, limit int) (string, *scanOutcome, error) {
 	logPath, err := resolveAuditLog()
 	if err != nil {
@@ -269,8 +276,9 @@ func scanOrErr(f viewFilter, cursor int64, limit int) (string, *scanOutcome, err
 	return logPath, out, nil
 }
 
-// summarizeAuditLog 聚合统计:只计数不驻留条目(与 scanAuditLog 同一套
-// 行解析与过滤判据,统计口径与时间线视图严格一致)。
+// summarizeAuditLog aggregates stats: counts only without retaining entries
+// (same line parsing and filter decision rules as scanAuditLog, so statistics
+// match the timeline views exactly).
 func summarizeAuditLog(logPath string, f viewFilter) (*summaryView, error) {
 	file, err := os.Open(logPath)
 	if err != nil {

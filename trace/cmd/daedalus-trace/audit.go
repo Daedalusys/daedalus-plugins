@@ -1,7 +1,9 @@
-// audit.go —— trace 的哈希链审计写入面。家族约定:helper 各服务器各持
-// 本地副本,不做跨插件共享;本插件不加载 policy.toml,不传 LogPath →
-// LogAudit 回退 DefaultLogPath()(env → /var/log/daedalus),与本服务器
-// 读取审计链的数据源解析链同构,trace 自身的调用因此也出现在回放视图里。
+// audit.go — hash-chain audit writer for trace. Family convention: each server
+// keeps its own local copy of the helper; it is not shared across plugins.
+// This plugin does not load policy.toml or pass LogPath, so LogAudit falls back
+// to DefaultLogPath() (env → /var/log/daedalus), the same resolution chain this
+// server uses to read the audit chain; trace's own calls therefore also appear
+// in the replay views.
 package main
 
 import (
@@ -12,9 +14,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// recordAudit 追加一条哈希链审计条目(只读工具,尽力而为):入参校验
-// 拒绝 denied,数据源不可读/扫描故障 error,其余 success。
-// 失败只落一行 stderr 警告,不改变工具结果。
+// recordAudit appends a hash-chain audit entry (read-only tool, best effort):
+// input-validation rejection maps to denied, unreadable data source or scan
+// failure to error, and the rest to success. Failures only write a one-line
+// stderr warning and never change the tool result.
 func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	if cause != nil {
 		args["error"] = shortErrText(cause)
@@ -37,14 +40,16 @@ func recordAudit(tool, outcome string, args map[string]any, cause error) {
 	}
 }
 
-// putOpt 仅记录客户端显式提供的可选参数(nil 表示未提供,不进链)。
+// putOpt records only optional arguments explicitly supplied by the client
+// (nil means absent and stays out of the chain).
 func putOpt[T any](args map[string]any, key string, v *T) {
 	if v != nil {
 		args[key] = *v
 	}
 }
 
-// shortErrText 截取错误消息,防超长行内容灌进哈希载荷。
+// shortErrText truncates error messages so oversized line content cannot flood
+// the hash payload.
 func shortErrText(err error) string {
 	const maxRunes = 200
 	r := []rune(err.Error())
