@@ -188,8 +188,9 @@ func TestPreview_ContainerKindCallsContainerObserve(t *testing.T) {
 	}
 }
 
-// The rollback surface selects observation per kind too: task rollback classification calls task-observe, not service-observe.
-func TestRollbackTaskCallsTaskObserve(t *testing.T) {
+// The rollback kind gate runs before any observation: a task rollback calls neither
+// task-observe nor service-observe, and the CLI rollback subcommand is never invoked.
+func TestRollbackTaskRejectedBeforeObservation(t *testing.T) {
 	txID := "0123456789abcdef"
 	statusJSON := `{"id":"` + txID + `","created_at":"2026-11-20T10:00:00Z","status":"applied",` +
 		`"steps":[{"index":0,"adapter":"task.set","args":{"name":"backup.timer","desired_state":"enabled"}}]}`
@@ -197,14 +198,20 @@ func TestRollbackTaskCallsTaskObserve(t *testing.T) {
 
 	_, rej := txRollback(defaultConfig(), rollbackIn{TxID: txID})
 	if rej == nil {
-		t.Fatal("观测不可得 ⇒ 属性未知 ⇒ 恒第三档 ⇒ 回滚应被拒")
+		t.Fatal("task 事务的回滚应按 kind 被拒")
+	}
+	if rej.Error != codeRollbackDenied || rej.Tier != string(autonomy.TierHuman) {
+		t.Fatalf("rej = %+v", rej)
 	}
 	calls := readCalls(t, f.calls)
-	if !hasCall(calls, "task-observe --name backup.timer") {
-		t.Fatalf("未调 task-observe: %v", calls)
+	if hasCall(calls, "task-observe") {
+		t.Fatalf("按 kind 拒绝前不应有观测调用: %v", calls)
 	}
 	if hasCall(calls, "service-observe") {
-		t.Fatalf("task 的回滚调了 service-observe: %v", calls)
+		t.Fatalf("task 的回滚不应调 service-observe: %v", calls)
+	}
+	if hasCall(calls, "rollback") {
+		t.Fatalf("按 kind 拒绝后不应调 rollback: %v", calls)
 	}
 }
 

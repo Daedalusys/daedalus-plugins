@@ -1,13 +1,13 @@
 # daedalus-plugins — Knowledge Base
 
 **Generated:** 2026-09-21(2026-10-21 校正 cap 清单与发布链)
-**Repo:** `github.com/Daedalusys/daedalus-plugins/<cap>` (13 子模块 monorepo)
+**Repo:** `github.com/Daedalusys/daedalus-plugins/<cap>` (14 子模块 monorepo)
 **Siblings:** `../daedalus-core/` (Daedalusys, runtime + image), `../daedalus-sdk/` (11 安全核心包)
 
 ## OVERVIEW
-Daedalus 插件仓根 = 四层结构中的**插件层**。13 个 Go 能力插件
+Daedalus 插件仓根 = 四层结构中的**插件层**。14 个 Go 能力插件
 (`fs` / `shell` / `pkg` / `sysinfo` / `service` / `blueprint` 为 6 个官方出厂件,
-`dupe` / `diskclean` / `organize` / `trace` / `proc` / `osstate` / `snapshot` 为观测与清理型,均 `runtime=native`)
+`tx` 为事务写通道,`dupe` / `diskclean` / `organize` / `trace` / `proc` / `osstate` / `snapshot` 为观测与清理型,均 `runtime=native`)
 的 monorepo,独立仓根。**copilot 插件**(Deno) 留主仓 `../daedalus-core/plugin/copilot/`,**不在此仓**。
 
 每个插件一个子目录、内含 `daedalus.plugin.json` (manifest) + `cmd/` (Go 源码) +
@@ -21,7 +21,7 @@ Daedalus 插件仓根 = 四层结构中的**插件层**。13 个 Go 能力插件
 ## STRUCTURE
 ```
 daedalus-plugins/
-├── go.work                          # 聚合 13 个插件模块 (use .)
+├── go.work                          # 聚合 14 个插件模块 (use .)
 ├── fs/                              # daedalus.fs  - 路径作用域文件读写
 │   ├── daedalus.plugin.json
 │   ├── cmd/daedalus-fs/             # Go 源码 (go-sdk stdio MCP 服务器)
@@ -75,6 +75,7 @@ daedalus-plugins/
 | `proc/` | `daedalus.proc` | `proc_list` / `proc_tree` / `proc_fds` / `proc_listen` / `proc_cgroup` | —(直读 `/proc`) | 进程/fd/监听端口/cgroup 只读侦察 (L0, 零 exec) — **不是** 进程控制(kill/signal/renice 走 `daedalus-tx`) |
 | `osstate/` | `daedalus.osstate` | `os_state` / `filesystem_info` | `sysinfo` | OS 身份(发行版/包管理器/init)与挂载点事实,只读,零 exec — **不是** 包管理器,也不改系统状态 |
 | `snapshot/` | `daedalus.snapshot` | `snapshot_backends` / `snapshot_list` | —(仅 `audit`) | 快照后端是否就位 + 快照列举,只读 — **不是** 快照工具,不创建/不删除/不回滚 |
+| `tx/` | `daedalus.tx` | `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback` | `autonomy`、`policy`、`audit`、`grant`、`pending` | 事务写通道(MCP 侧唯一写面):`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind;task/container 事务的 `tx_rollback` 一律按 kind 整笔拒绝(与档位无关),须由人执行 `daedalus-tx rollback <tx-id>` — **不是** 事务引擎本身(引擎在 core 仓 `cmd/daedalus-tx`) |
 
 ## 命名语义 (目录名 ≠ 系统组件,是"能力提供者")
 
@@ -94,10 +95,11 @@ daedalus-plugins/
   - **注释门禁**: 由 `daedalus-core` 仓的 `tests/ci/comment-language.sh` 统一守四仓(扫 `.go`/`.sh`/`.ts`/`.yml` 的注释行)。允许清单已清零(`BASELINE_MAX=0`),四仓任一处出现中文注释即红;heredoc 体、跨行引号字符串与字符串字面量里的文本不算注释,不受约束。
 - **插件布局统一**: 每个 `<cap>/` = `daedalus.plugin.json` + `cmd/daedalus-<cap>/` + `bin/daedalus-<cap>` + `go.mod` + `go.sum` (+ 可选 `i18n/`,`blueprint/` 独有 `blueprints/`)。
 - **独立 go.mod**: 每插件 `module github.com/Daedalusys/daedalus-plugins/<cap>`,**不聚合到根模块**;跨插件共享代码 → 提 SDK,不要在本仓共享子包。
-- **跨仓 dev 桥**: 各插件 `go.work.example` (`use ( . ../../daedalus-sdk )`) 是单仓 clone 兜底;三仓平级 clone 时以主仓 `../daedalus-core/go.work` 为准 — 它 `use` 全部 cap 并对 SDK 的两个 require 版本各钉一行 replace,workspace 级 replace 覆盖模块级,因此本地无需符号链接桥。
-- **release 即供料口**: 本仓经 `.github/workflows/release.yml` 发布 GitHub release(13 个 `daedalus.<cap>.plugin.zip`),主仓 CI 构建镜像时用 `gh release download` 取 **latest**。因此 release 是链路的一环,不是可跳过的可选步骤;`bin/` 与 zip 都不入库。
+- **跨仓 dev 桥**: 各插件 `go.work.example` (`use ( . ../../daedalus-sdk )`) 是单仓 clone 兜底;三仓平级 clone 时以主仓 `../daedalus-core/go.work` 为准 — 它 `use` 全部 cap 并对 SDK 的各 require 版本各钉一行 replace,workspace 级 replace 覆盖模块级,因此本地无需符号链接桥。
+- **tx 插件的档位与危险名单**: 档位由 `autonomy` 判定(出厂预设 + 档位表 + 危险名单)。`systemd:user:start:*` 与 `podman:start:*` 是 auto(降档条件 = action=start + 已启用 + 未运行 + 属性已知),`podman:stop:*` 仍 confirm;观测查不到 ⇒ 属性未知 ⇒ human 档 —— task/container **不再恒 human**。危险名单两个维度:`high_risk_services` 平铺(对所有 kind 生效,`sshd` 仍否掉 `sshd.timer`),`high_risk_tasks` / `high_risk_containers` 按 kind 生效(`Attributes.Kind` + `Config.DenyNamesByKind`,timer 名不牵连 service、容器名不牵连 timer)。
+- **release 即供料口**: 本仓经 `.github/workflows/release.yml` 发布 GitHub release(14 个 `daedalus.<cap>.plugin.zip`),主仓 CI 构建镜像时用 `gh release download` 取 **latest**。因此 release 是链路的一环,不是可跳过的可选步骤;`bin/` 与 zip 都不入库。
 - **Blueprint 数据单一事实源**: `blueprint/blueprints/<id>/` 是唯一权威;主仓 `just blueprint-embed` rsync 到 `cmd/daedalus-blueprint/blueprints/` 供 `//go:embed`,**复制产物不入库**。
-- **manifest `resources`**: `service` 和 `pkg` 两个插件声明 `resources[]` (`kind=service` / `kind=package`),其余 11 个不写。`name="*"` 匹配所有资源。
+- **manifest `resources`**: `service` 和 `pkg` 两个插件声明 `resources[]` (`kind=service` / `kind=package`),其余 12 个不写。`name="*"` 匹配所有资源。
 - **i18n**: locale 文件在 `<cap>/i18n/<locale>.json` (POSIX 下划线命名);manifest 声明 `"i18n": ["en_US", "zh_CN"]` 数组,en_US 必定位兜底。
 - **禁止注释引用计划编号**: `todo N` / `决策 N` / `oracle review` / `round-N` 等进度信息写 commit message 或 `.omo/plans/`,不进源码注释。
 - **注释只写 why,不写 what**: 代码可自解释处不加注释。
@@ -110,8 +112,8 @@ daedalus-plugins/
 发布出口分两段:本仓 GitHub release 供料,主仓镜像构建消费。release zip 是主仓 CI 构建镜像的唯一插件来源。
 
 1. **改插件源码**(本仓 `<cap>/cmd/` 或 manifest) → 逐 cap 独立模块自检 `cd <cap> && go build ./cmd/... && go test ./...`(仓根无 go.mod,根目录 `go build ./...` 在 workspace 形态下不可用);
-2. **SDK 变更联动**: 插件依赖的 SDK 包改动在 `../daedalus-sdk/` 独立演进。13 个 cap 的 `go.mod` 必须 require **同一个** SDK 版本,该版本同时写在 `test.yml` / `release.yml` 的 `env.SDK_VERSION`,并作为 checkout 的 tag(`ref: v${{ env.SDK_VERSION }}`);两处不一致会被「SDK 版本一致性门禁」当场拒。抬 SDK 版本 = 一次本仓发版;
-3. **发 release**: push `v*` tag,或 `gh workflow run release.yml -f tag=vX.Y.Z` → `release.yml` 逐 cap `go build` 并用 `daedalus-plugin-pack` 打 13 个 `daedalus.<cap>.plugin.zip`(注入逐条目 sha256 + manifest 规范化自摘要),再 `gh release create/upload` 发布;
+2. **SDK 变更联动**: 插件依赖的 SDK 包改动在 `../daedalus-sdk/` 独立演进。14 个 cap 的 `go.mod` 必须 require **同一个** SDK 版本(当前 v0.8.0),该版本同时写在 `test.yml` / `release.yml` 的 `env.SDK_VERSION`,并作为 checkout 的 tag(`ref: v${{ env.SDK_VERSION }}`);两处不一致会被「SDK 版本一致性门禁」当场拒。抬 SDK 版本 = 一次本仓发版;
+3. **发 release**: push `v*` tag,或 `gh workflow run release.yml -f tag=vX.Y.Z` → `release.yml` 逐 cap `go build` 并用 `daedalus-plugin-pack` 打 14 个 `daedalus.<cap>.plugin.zip`(注入逐条目 sha256 + manifest 规范化自摘要),再 `gh release create/upload` 发布;
 
    **第三条边(打包器 + 工具链)**: zip 里装的是 Go 二进制,「同一 tag 重新构建出同字节」
    要求打包器与工具链都不浮动。打包器取自 core 仓 `cmd/daedalus-plugin-pack`,钉 **commit**
@@ -154,7 +156,7 @@ cd shell && go build ./... && go test ./...
 cd blueprint && go build ./... && go test ./...
 
 # 全仓构建/测试 (仓根不是模块,必须逐 cap 独立跑;与 CI test.yml 同款循环)
-for cap in fs shell pkg sysinfo service blueprint dupe diskclean organize trace proc osstate snapshot; do
+for cap in fs shell pkg sysinfo service blueprint dupe diskclean organize trace proc osstate snapshot tx; do
     (cd "$cap" && go build ./... && go test ./...)
 done
 
@@ -177,5 +179,5 @@ daedalus-host -dir <unpacked-plugin-dir> verify daedalus.fs
 - **跨仓契约钉子**: Go↔Deno 跨语言契约 (`tests/deno/shellpolicy_contract.test.ts` 在主仓) + 各仓漂移测试 (三点防漂移链) 是 SDK / Copilot / 插件三方同步的强制约束。
 - **Blueprint 数据双源陷阱**: 源码侧 `blueprint/blueprints/` 与构建侧 `cmd/daedalus-blueprint/blueprints/` (//go:embed 目标) **同名目录**但职责不同 — 前者是单一事实源,后者是构建期复制产物(不入库);改蓝图**只改前者**,跑 `just blueprint-embed` 重生后者。
 - **service 资源范围**: `service` 插件是**唯一**声明 `resources[].kind=service` 的官方插件,作用域 `name=*` 匹配所有 systemd 单元;新增资源 Kind 必经 `daedalus-sdk/objectmodel`。
-- **本仓是供料仓,不是终端发布物**: 有版本 tag 与 GitHub release(`release.yml` 出 13 个 zip),但用户可见的发布物仍是主仓镜像;latest zip 一旦落后于主仓 `policy.toml`,镜像构建就会在 76 失败。
+- **本仓是供料仓,不是终端发布物**: 有版本 tag 与 GitHub release(`release.yml` 出 14 个 zip),但用户可见的发布物仍是主仓镜像;latest zip 一旦落后于主仓 `policy.toml`,镜像构建就会在 76 失败。
 - 老仓 `Daedalusys/Daedalusys` 已于 2026-09-21 archived,历史 issue 保留可读;新 issue 一律开在本仓。

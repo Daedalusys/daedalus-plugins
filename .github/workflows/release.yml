@@ -43,7 +43,7 @@ permissions:
 env:
   CAPS: "fs shell pkg sysinfo service blueprint dupe diskclean organize trace proc osstate snapshot tx"
   # SDK version required by all 14 caps (single source of truth); checkout and verification both read it.
-  SDK_VERSION: "0.5.1"
+  SDK_VERSION: "0.8.0"
   # Pin the packer to a **specific commit** of core (not a branch, not a tag):
   # it decides manifest canonicalization and per-entry checksums inside the zip,
   # and floating it makes the same tag's zip bytes irreproducible. Bumping it =

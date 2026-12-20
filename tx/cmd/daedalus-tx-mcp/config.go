@@ -41,7 +41,23 @@ func loadRuntime(stderr io.Writer) (*autonomy.Config, error) {
 	policyAuditLogPath = p.Audit.LogPath
 	// [fleet].high_risk_services has the same semantics as the tier table's deny_names
 	// (bare-name prefix); after merging, Classify's first gate handles both uniformly.
+	// It stays flat on purpose (applies to every kind): moving it into the kind dimension
+	// would stop sshd.timer from being denied and weaken an existing boundary.
 	cfg.DenyNames = append(cfg.DenyNames, p.Fleet.HighRiskServices...)
+	// The task/container lists are kind-scoped: a timer name must not deny a service and a
+	// container name must not deny a timer. The tier table file format never carries this
+	// dimension and assigning into a nil map panics, so the map is allocated here.
+	if len(p.Fleet.HighRiskTasks) > 0 || len(p.Fleet.HighRiskContainers) > 0 {
+		if cfg.DenyNamesByKind == nil {
+			cfg.DenyNamesByKind = map[string][]string{}
+		}
+		if len(p.Fleet.HighRiskTasks) > 0 {
+			cfg.DenyNamesByKind[kindTask] = p.Fleet.HighRiskTasks
+		}
+		if len(p.Fleet.HighRiskContainers) > 0 {
+			cfg.DenyNamesByKind[kindContainer] = p.Fleet.HighRiskContainers
+		}
+	}
 	return cfg, nil
 }
 
