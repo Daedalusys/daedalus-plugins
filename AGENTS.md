@@ -91,6 +91,7 @@ daedalus-plugins/
 - **注释语言(强制)**: 本仓全部 `.go` / `daedalus.plugin.json` 注释字段 / `template.tmpl` / `*.sh` 注释**必须英文**。标识符 / 字符串字面量 / JSON 键 / HTTP 头保留英文。注释按同一把尺子取舍:
   - **该留**: why(为什么这么做 / 为什么不能那么做)、证据型 why(实测日期、run id、issue 号、错误原文)、不变量(invariant)。
   - **该删**: 只写 what(复述代码本身)、现状陈述(描述"现在是什么",会随时间腐烂)、进度痕迹(计划编号 / 轮次 / 阶段)、精确行号引用(`foo.go:123`)、与代码矛盾或与相邻文件重复的注释。
+  - **注释门禁**: 由 `daedalus-core` 仓的 `tests/ci/comment-language.sh` 统一守四仓(扫 `.go`/`.sh`/`.ts`/`.yml` 的注释行)。允许清单已清零(`BASELINE_MAX=0`),四仓任一处出现中文注释即红;heredoc 体、跨行引号字符串与字符串字面量里的文本不算注释,不受约束。
 - **插件布局统一**: 每个 `<cap>/` = `daedalus.plugin.json` + `cmd/daedalus-<cap>/` + `bin/daedalus-<cap>` + `go.mod` + `go.sum` (+ 可选 `i18n/`,`blueprint/` 独有 `blueprints/`)。
 - **独立 go.mod**: 每插件 `module github.com/Daedalusys/daedalus-plugins/<cap>`,**不聚合到根模块**;跨插件共享代码 → 提 SDK,不要在本仓共享子包。
 - **跨仓 dev 桥**: 各插件 `go.work.example` (`use ( . ../../daedalus-sdk )`) 是单仓 clone 兜底;三仓平级 clone 时以主仓 `../daedalus-core/go.work` 为准 — 它 `use` 全部 cap 并对 SDK 的两个 require 版本各钉一行 replace,workspace 级 replace 覆盖模块级,因此本地无需符号链接桥。
