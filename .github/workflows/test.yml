@@ -21,9 +21,12 @@ on:
     # AGENTS.md). The protection rule also has strict=true +
     # enforce_admins=true, leaving no wiggle room.
   push:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
+    # Deliberately no paths-ignore: every push to main now also runs the
+    # "Release Sync (main covered by latest release)" gate, so each merge has
+    # to be followed by a release to turn that job green. This is by design
+    # (the image consumes release assets, not main source), not a regression:
+    # a docs-only push keeps the gate red until the next release, exactly as
+    # a code push does.
   workflow_dispatch:
 
 # Concurrency: one run per workflow per ref at a time; a new push cancels the old run.
@@ -42,7 +45,7 @@ env:
   # pins the tag and verifies each go.mod against it — previously SDK checkout
   # carried no ref and took the default branch: the same commit rerun the next
   # day could get a different SDK, and "the v0.x.y zip is reproducible" did not hold.
-  SDK_VERSION: "0.5.1"
+  SDK_VERSION: "0.8.0"
   # Go toolchain pinned to an exact version, same value as env.GO_VERSION in
   # release.yml: a floating patch would make the same source build different
   # binary bytes in the two workflows.

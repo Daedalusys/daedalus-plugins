@@ -141,7 +141,10 @@ func buildPreview(kind, desiredState, name, domain string, cfg *autonomy.Config,
 	}
 
 	scope := spec.scope(verb, name)
+	// Kind selects the kind-scoped high-risk list; an empty kind would apply none, so it is
+	// always filled from the descriptor table (never guessed by the caller).
 	attrs := autonomy.Attributes{
+		Kind:    spec.Kind,
 		Domain:  domainUser,
 		Enabled: obs.enabled,
 		Running: obs.running,

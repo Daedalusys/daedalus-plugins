@@ -51,6 +51,25 @@ type rollbackRejection struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+// rollbackStep is one journal step parsed far enough to resolve its kind; args stay raw
+// until the kind gate has passed, so a malformed payload cannot mask a kind rejection.
+type rollbackStep struct {
+	spec kindSpec
+	args json.RawMessage
+}
+
+// firstNonServiceStep returns the first step whose kind is not service: task/container
+// transactions are rejected as a whole, and a mixed transaction is rejected too (rollback
+// acts on all steps and cannot cherry-pick one).
+func firstNonServiceStep(steps []rollbackStep) (rollbackStep, bool) {
+	for _, step := range steps {
+		if step.spec.Kind != kindService {
+			return step, true
+		}
+	}
+	return rollbackStep{}, false
+}
+
 // txRollback is the full "reclassify → maybe execute" flow. Auditing is written here in one
 // place: rejections and successes must leave the same-shaped evidence (tx_id / tier / decision source).
 func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRejection) {
@@ -95,6 +114,9 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 	tier := autonomy.TierAuto
 	scopes := make([]string, 0, len(doc.Steps))
 	reasons := make([]string, 0, len(doc.Steps))
+	// The steps are parsed first and gated by kind afterwards: the gate must not depend on an
+	// observation result, otherwise it would drift with the observation capability.
+	steps := make([]rollbackStep, 0, len(doc.Steps))
 	for _, raw := range doc.Steps {
 		var step struct {
 			Adapter string          `json:"adapter"`
@@ -120,8 +142,27 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 				Detail:  "只支持 service.set/task.set/container.set,收到 " + step.Adapter,
 			})
 		}
+		steps = append(steps, rollbackStep{spec: spec, args: step.Args})
+	}
+	// Kind gate: task/container transactions are never rolled back by this tool, whatever the
+	// tier says. The tier is not a stable invariant for them — it moves with the observation
+	// capability and the factory presets (task/container landed in tier 3 only because their
+	// observation was unavailable), so the kind is the invariant. The gate runs before any
+	// observation and before the rollback subcommand: the rejection happens before side effects.
+	if step, ok := firstNonServiceStep(steps); ok {
+		args["tier"] = string(autonomy.TierHuman)
+		return denyRollback(args, &rollbackRejection{
+			Error:   codeRollbackDenied,
+			TxID:    in.TxID,
+			Outcome: "denied",
+			Tier:    string(autonomy.TierHuman),
+			Reason:  "task/container 事务的回滚只由人执行",
+			Detail:  "该事务含 " + step.spec.Kind + " 步(按 kind 整笔拒绝,与档位无关);请由人执行 daedalus-tx rollback " + in.TxID,
+		})
+	}
+	for _, step := range steps {
 		var stepArgs setStep
-		if err := json.Unmarshal(step.Args, &stepArgs); err != nil {
+		if err := json.Unmarshal(step.args, &stepArgs); err != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
 				TxID:    in.TxID,
@@ -131,21 +172,21 @@ func txRollback(cfg *autonomy.Config, in rollbackIn) (rollbackView, *rollbackRej
 			})
 		}
 		// Name gate chosen per kind: each kind has a different name shape (unit/timer/container name).
-		name, err := spec.Normalize(stepArgs.Name)
+		name, err := step.spec.Normalize(stepArgs.Name)
 		if err != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,
 				TxID:    in.TxID,
 				Outcome: "denied",
-				Reason:  "步骤目标不是可判定的 " + spec.Kind + " 对象",
+				Reason:  "步骤目标不是可判定的 " + step.spec.Kind + " 对象",
 				Detail:  shortErrText(err),
 			})
 		}
 		// Attributes are re-observed before rollback: the tier at issuance/first execution does not count.
 		// Read-only observation is selected per kind: service → service-observe, task → task-observe,
 		// container → container-observe; not found ⇒ known=false ⇒ unknown-attribute gate ⇒ strictest tier.
-		obs := observeForKind(spec.Kind, name)
-		view, serr := buildPreview(spec.Kind, stepArgs.DesiredState, name, domainUser, cfg, obs)
+		obs := observeForKind(step.spec.Kind, name)
+		view, serr := buildPreview(step.spec.Kind, stepArgs.DesiredState, name, domainUser, cfg, obs)
 		if serr != nil {
 			return denyRollback(args, &rollbackRejection{
 				Error:   codeUnsupportedRollbackTarget,

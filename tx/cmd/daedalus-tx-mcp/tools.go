@@ -106,9 +106,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 			"再用会返回 approval_consumed。批准记录里带着请求者,只对申请这条待办的那位执行者\n" +
 			"生效;别人拿着它不是批给你的(approval_for_other_user)。\n\n" +
 			"支持三种 kind:service(systemd 单元)、task(systemd user 域 timer)、container(rootless podman 容器)。\n" +
-			"task 与 container 各有自己的只读观测(task-observe / container-observe):查不到 ⇒ 属性未知 ⇒ 落 human 档(每次需人批准);\n" +
-			"其回滚同样走档位判定:落 human 档时 MCP 的 tx_rollback 整笔拒绝,须由人执行 " +
-			"`daedalus-tx rollback`。\n" +
+			"task 与 container 各有自己的只读观测(task-observe / container-observe):查不到 ⇒ 属性未知 ⇒ 落 human 档(每次需人批准)。\n" +
+			"task/container 事务的回滚一律整笔拒绝(按 kind 判定,与档位无关):MCP 的 tx_rollback 不回滚它们," +
+			"须由人执行 `daedalus-tx rollback <tx-id>`。\n" +
 			"task.absent 与 container.present 不在 MCP 面。\n\n" +
 			"参数:\n    kind: 对象类型,service|task|container。\n" +
 			"    name: service 必须以 .service 结尾;task 必须以 .timer 结尾;container 是容器名(都不做隐式补后缀)。\n" +
@@ -224,7 +224,9 @@ func newServer(cfg *autonomy.Config) *mcp.Server {
 		Name: "tx_rollback",
 		Description: "按 tx_id 回滚(写面)。回滚同样走档位判定,不是免票通道:从 journal 的每一步" +
 			"重建目标作用域并重新认定属性,任一步落在第三档就整笔拒绝,且不调用 rollback。" +
-			"未知适配器或参数无法重建目标时同样 fail-closed。\n\n" +
+			"未知适配器或参数无法重建目标时同样 fail-closed。\n" +
+			"含 task/container 步的事务一律整笔拒绝(按 kind 判定,与档位无关):MCP 不回滚它们," +
+			"须由人执行 `daedalus-tx rollback <tx-id>`。\n\n" +
 			"参数:\n    tx_id: 16 位小写十六进制事务 ID。\n\n" +
 			"返回(成功):{tx_id,outcome:\"rolled_back\",tier}。\n" +
 			"返回(拒绝):{error,tx_id,outcome:\"denied\",tier?,reason,detail?} —— error 是机器可读码:" +
