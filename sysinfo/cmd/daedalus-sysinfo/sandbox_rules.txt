@@ -1,0 +1,24 @@
+# Base Landlock rule set for daedalus-sysinfo, embedded into the binary.
+# Trimmed from the 2026-12-21 Landlock trimming evidence: only paths the
+# sysinfo tools and Go runtime actually touch remain.
+#
+# Both ip locations are listed on purpose (distro difference); sandbox.Apply
+# skips a missing path and logs it.
+/etc/os-release | read
+/usr/lib/os-release | read
+/proc/cpuinfo | read
+/proc/meminfo | read
+/usr/sbin/ip | read+exec
+/usr/bin/ip | read+exec
+# /proc/self/net must be directory-level (per-open inodes on /proc/net/*);
+# it is only needed by the /proc/net/dev fallback.
+/proc/self/net | read
+# /lib64 needs read+exec: the ELF loader is opened with EXECUTE, and read
+# alone makes `exec ip` return EACCES.
+/lib64 | read+exec
+# /dev/null needs read because os/exec wires it as the child's stdin.
+/dev/null | read
+# Best-effort Go runtime reads.
+/etc/localtime | read
+/etc/nsswitch.conf | read
+/sys/kernel/mm/transparent_hugepage/hpage_pmd_size | read
