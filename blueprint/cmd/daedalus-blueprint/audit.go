@@ -1,6 +1,7 @@
 // audit.go — the hash-chain audit write surface for blueprint. Family convention: each
 // server keeps its own local copy of the helper instead of sharing it across plugins; the
-// log path goes through resolveAuditPath (env > policy [audit].log_path > DefaultLogPath).
+// log path goes through resolveAuditPath (env verbatim > policy [audit].log_path as a
+// candidate with the SDK's per-user fallback).
 // All six tools audit through recordAudit in this file at their handler's choke point —
 // tool logic only returns an outcome token and must not open its own write entry in a
 // branch (apply/remove's former legacy writeBlueprintAudit is what dropped rejection

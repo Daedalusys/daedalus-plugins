@@ -146,11 +146,21 @@ func isCleanShutdown(err error) bool {
 }
 
 // auditPath resolves the audit log destination: DAEDALUS_AUDIT_LOG_PATH wins
-// (matching shell_server.ts semantics and preserving caller compatibility),
-// then [audit].log_path.
+// verbatim (matching shell_server.ts semantics and preserving caller
+// compatibility); otherwise [audit].log_path is a CANDIDATE -- the SDK probes
+// it and falls back to the per-user path under $HOME when it is not writable,
+// so an unprivileged client still lands its entries on a chain (core#252).
+//
+// When the SDK reports that no location is writable (no HOME fallback, or a
+// non-permission errno) the candidate is returned unchanged: the write then
+// fails naming the configured path instead of quietly landing on another
+// chain.
 func auditPath(p *policy.Policy) string {
 	if v := os.Getenv(shellpolicy.AuditPathEnv); v != "" {
 		return v
+	}
+	if resolved := audit.ResolveLogPathFrom(p.Audit.LogPath); resolved != "" {
+		return resolved
 	}
 	return p.Audit.LogPath
 }

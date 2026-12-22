@@ -138,12 +138,22 @@ func applyPolicy() error {
 // verification would break, so everything goes through resolveAuditPath.
 var policyAuditLogPath string
 
-// resolveAuditPath resolves the audit log path: DAEDALUS_AUDIT_LOG_PATH env first, then
-// policy [audit].log_path, and when both are empty LogAudit falls back to DefaultLogPath()
-// (same precedence as daedalus-shell's auditPath).
+// resolveAuditPath resolves the audit log destination: DAEDALUS_AUDIT_LOG_PATH
+// wins verbatim (caller intent is never relocated); otherwise policy
+// [audit].log_path is a CANDIDATE -- the SDK probes it and falls back to the
+// per-user path under $HOME when it is not writable, so an unprivileged client
+// still lands its entries on a chain (core#252).
+//
+// When the SDK reports that no location is writable (no HOME fallback, or a
+// non-permission errno) the candidate is returned unchanged: the write then
+// fails naming the configured path instead of quietly landing on another
+// chain.
 func resolveAuditPath() string {
 	if v := os.Getenv(audit.EnvLogPath); v != "" {
 		return v
+	}
+	if resolved := audit.ResolveLogPathFrom(policyAuditLogPath); resolved != "" {
+		return resolved
 	}
 	return policyAuditLogPath
 }
