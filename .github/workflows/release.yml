@@ -114,7 +114,7 @@ jobs:
         # version must be >= the go directive of built modules. Pin an exact
         # version rather than 1.26.x: a floating patch would make binaries (in
         # the zip) rebuilt from the same tag differ in bytes.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '${{ env.GO_VERSION }}'
           # This workflow is only triggered by tag push / workflow_dispatch,

@@ -109,7 +109,7 @@ jobs:
         # be older, so pin explicitly. setup-go sets GOTOOLCHAIN=local, so this
         # version must be >= the go directive of built modules. Exact version
         # (not 1.26.x) matches release.yml: identical build inputs make outputs comparable.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '${{ env.GO_VERSION }}'
           # This job is triggered by pull_request → explicitly disable the
