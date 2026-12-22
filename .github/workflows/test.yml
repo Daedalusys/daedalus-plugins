@@ -45,7 +45,7 @@ env:
   # pins the tag and verifies each go.mod against it — previously SDK checkout
   # carried no ref and took the default branch: the same commit rerun the next
   # day could get a different SDK, and "the v0.x.y zip is reproducible" did not hold.
-  SDK_VERSION: "0.9.0"
+  SDK_VERSION: "0.10.0"
   # Go toolchain pinned to an exact version, same value as env.GO_VERSION in
   # release.yml: a floating patch would make the same source build different
   # binary bytes in the two workflows.

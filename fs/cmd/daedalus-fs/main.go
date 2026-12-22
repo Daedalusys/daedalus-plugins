@@ -254,16 +254,49 @@ func readCapped(safePath string, size int64) (data []byte, truncated bool, err e
 }
 
 // handleWriteFile ports writeFileTool from fs_server.ts. Mutating tools fail
-// closed: when audit evidence never reaches the chain the operation's effect
-// cannot be proven to compliance, so it returns an error result and explicitly
-// forbids blind retry. args records only path and byte count; file contents
-// never enter the chain.
+// closed, and the audit evidence is written BEFORE the mutation: a chain that
+// cannot be written refuses the write, so the target is neither created nor
+// modified and the tool reports that the write was not applied. args records
+// only path and byte count; file contents never enter the chain.
 func handleWriteFile(_ context.Context, _ *mcp.CallToolRequest, in writeFileIn) (*mcp.CallToolResult, any, error) {
+	args := map[string]any{"path": in.Path, "bytes": len(in.Content)}
+	// Phase 1 -- validate: nothing has been touched yet, so a denial needs no
+	// rollback and the chain records the rejection.
+	if _, err := prepareWriteTarget(in.Path); err != nil {
+		if aerr := recordAudit("write_file", "denied", args, err); aerr != nil {
+			return auditBrokenResult("write_file", aerr), nil, nil
+		}
+		return toolError(err), nil, nil
+	}
+	// Phase 2 -- the chain entry goes in before the mutation: an unauthorized
+	// write must never leave a side effect without evidence.
+	if aerr := recordAudit("write_file", "success", args, nil); aerr != nil {
+		return auditNotAppliedResult("write_file", aerr), nil, nil
+	}
+	// Phase 3 -- apply the mutation. writeFileResult re-validates and writes:
+	// it is the mutation primitive, and re-running the (cheap, side-effect
+	// free) validation keeps it usable on its own.
 	res, outcome, cause := writeFileResult(in)
-	if err := recordAudit("write_file", outcome, map[string]any{"path": in.Path, "bytes": len(in.Content)}, cause); err != nil {
-		return auditBrokenResult("write_file", err), nil, nil
+	if outcome != "success" {
+		// The chain already carries the attempt; the corrective entry keeps it
+		// from reading as a completed write.
+		_ = recordAudit("write_file", outcome, args, cause)
 	}
 	return res, nil, nil
+}
+
+// prepareWriteTarget validates the destination of write_file without touching
+// the filesystem: the audit evidence has to be written before the mutation, so
+// the handler needs the validation verdict first.
+func prepareWriteTarget(path string) (string, error) {
+	safePath, err := validateWriteTarget(path)
+	if err != nil {
+		return "", err
+	}
+	if info, statErr := os.Stat(safePath); statErr == nil && info.IsDir() {
+		return "", fmt.Errorf("Target is a directory: %s", path)
+	}
+	return safePath, nil
 }
 
 // Write paths must pass the second tier: the allowlist can be widened by policy
@@ -271,13 +304,9 @@ func handleWriteFile(_ context.Context, _ *mcp.CallToolRequest, in writeFileIn) 
 // widened /etc or /proc as writable; the second tier is the last line independent
 // of the allowlist.
 func writeFileResult(in writeFileIn) (*mcp.CallToolResult, string, error) {
-	safePath, err := validateWriteTarget(in.Path)
+	safePath, err := prepareWriteTarget(in.Path)
 	if err != nil {
 		return toolError(err), "denied", err
-	}
-	if info, err := os.Stat(safePath); err == nil && info.IsDir() {
-		e := fmt.Errorf("Target is a directory: %s", in.Path)
-		return toolError(e), "denied", e
 	}
 	// Create parent directories automatically; existing or failed creation is
 	// silent like TS (its empty catch).
@@ -328,24 +357,46 @@ func listDirResult(in listDirIn) (*mcp.CallToolResult, string, error) {
 }
 
 // handleMoveFile ports moveFileTool from fs_server.ts. Mutating tools fail
-// closed, with the same semantics as handleWriteFile.
+// closed, with the same semantics as handleWriteFile: the chain entry is
+// written before the rename, so a chain that cannot be written leaves both
+// ends untouched.
 func handleMoveFile(_ context.Context, _ *mcp.CallToolRequest, in moveFileIn) (*mcp.CallToolResult, any, error) {
+	args := map[string]any{"src": in.Src, "dst": in.Dst}
+	if _, _, err := prepareMoveTarget(in); err != nil {
+		if aerr := recordAudit("move_file", "denied", args, err); aerr != nil {
+			return auditBrokenResult("move_file", aerr), nil, nil
+		}
+		return toolError(err), nil, nil
+	}
+	if aerr := recordAudit("move_file", "success", args, nil); aerr != nil {
+		return auditNotAppliedResult("move_file", aerr), nil, nil
+	}
 	res, outcome, cause := moveFileResult(in)
-	if err := recordAudit("move_file", outcome, map[string]any{"src": in.Src, "dst": in.Dst}, cause); err != nil {
-		return auditBrokenResult("move_file", err), nil, nil
+	if outcome != "success" {
+		_ = recordAudit("move_file", outcome, args, cause)
 	}
 	return res, nil, nil
+}
+
+// prepareMoveTarget validates both ends of move_file without touching the
+// filesystem, so the handler can write the chain entry before the rename.
+func prepareMoveTarget(in moveFileIn) (string, string, error) {
+	safeSrc, err := pathguard.ValidateWritePath(in.Src)
+	if err != nil {
+		return "", "", err
+	}
+	safeDst, err := validateWriteTarget(in.Dst)
+	if err != nil {
+		return "", "", err
+	}
+	return safeSrc, safeDst, nil
 }
 
 // Moving is "read + delete", so the source end is also write semantics:
 // guarding only the destination would leave a read-side gap that lets
 // /etc/shadow be moved away, so both ends pass the second tier.
 func moveFileResult(in moveFileIn) (*mcp.CallToolResult, string, error) {
-	safeSrc, err := pathguard.ValidateWritePath(in.Src)
-	if err != nil {
-		return toolError(err), "denied", err
-	}
-	safeDst, err := validateWriteTarget(in.Dst)
+	safeSrc, safeDst, err := prepareMoveTarget(in)
 	if err != nil {
 		return toolError(err), "denied", err
 	}
