@@ -88,6 +88,11 @@ type emptyIn struct{}
 var noArgsSchema = &jsonschema.Schema{Type: "object"}
 
 func main() {
+	if err := sandboxStartup(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: sandbox: %v\n", serverName, err)
+		os.Exit(1)
+	}
+
 	server := newServer(sysinfo.NewService(nil, "", nil))
 
 	// SIGINT/SIGTERM trigger graceful shutdown; errors from Run go to stderr so
