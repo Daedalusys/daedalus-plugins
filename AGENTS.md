@@ -112,7 +112,7 @@ daedalus-plugins/
 发布出口分两段:本仓 GitHub release 供料,主仓镜像构建消费。release zip 是主仓 CI 构建镜像的唯一插件来源。
 
 1. **改插件源码**(本仓 `<cap>/cmd/` 或 manifest) → 逐 cap 独立模块自检 `cd <cap> && go build ./cmd/... && go test ./...`(仓根无 go.mod,根目录 `go build ./...` 在 workspace 形态下不可用);
-2. **SDK 变更联动**: 插件依赖的 SDK 包改动在 `../daedalus-sdk/` 独立演进。14 个 cap 的 `go.mod` 必须 require **同一个** SDK 版本(当前 v0.8.1),该版本同时写在 `test.yml` / `release.yml` 的 `env.SDK_VERSION`,并作为 checkout 的 tag(`ref: v${{ env.SDK_VERSION }}`);两处不一致会被「SDK 版本一致性门禁」当场拒。抬 SDK 版本 = 一次本仓发版;
+2. **SDK 变更联动**: 插件依赖的 SDK 包改动在 `../daedalus-sdk/` 独立演进。14 个 cap 的 `go.mod` 必须 require **同一个** SDK 版本(当前 v0.9.0),该版本同时写在 `test.yml` / `release.yml` 的 `env.SDK_VERSION`,并作为 checkout 的 tag(`ref: v${{ env.SDK_VERSION }}`);两处不一致会被「SDK 版本一致性门禁」当场拒。抬 SDK 版本 = 一次本仓发版;
 3. **发 release**: push `v*` tag,或 `gh workflow run release.yml -f tag=vX.Y.Z` → `release.yml` 逐 cap `go build` 并用 `daedalus-plugin-pack` 打 14 个 `daedalus.<cap>.plugin.zip`(注入逐条目 sha256 + manifest 规范化自摘要),再 `gh release create/upload` 发布;
 
    **第三条边(打包器 + 工具链)**: zip 里装的是 Go 二进制,「同一 tag 重新构建出同字节」
